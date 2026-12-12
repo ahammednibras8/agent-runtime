@@ -1,0 +1,125 @@
+# Agent Runtime
+
+A planned, typed Python SDK for reliable AI agent execution.
+
+Agent Runtime is developer infrastructure: a reusable library that sits between an application and its models and tools. Its goal is to handle the execution loop, conversation state, tool dispatch, output validation, failures, and resource limits so application developers can focus on their agents' behavior.
+
+The project’s defining engineering goal is **recovering from interrupted agent execution** through persisted state and checkpointing.
+
+## Status
+
+**Planning stage.** This repository currently contains this README only. There is no working SDK, installable release, or implemented recovery mechanism yet. The project name and public API are provisional.
+
+We are starting from zero and building incrementally. The first checkpoint is understanding Python packages, imports, and how another developer can install and use our code.
+
+## Why build this?
+
+Calling a language model is only one part of running an agent. Developers also need to represent messages, execute tools, validate inputs and outputs, track usage, and decide what happens when execution fails.
+
+This project has two goals:
+
+- Build a useful SDK with explicit, testable execution behavior.
+- Develop the ability to implement and explain its core mechanisms independently, from Python modules to state machines and failure recovery.
+
+We will implement the core execution loop ourselves, without depending on an existing agent framework.
+
+## Proposed usage
+
+The following illustrates a possible future API. It is not runnable today, and the interface will evolve as we build the library.
+
+```python
+from agent_runtime import Agent
+
+agent = Agent(
+    model="openai",
+    max_steps=10,
+    timeout=60,
+)
+
+
+@agent.tool
+def get_account_balance(account_id: str) -> float:
+    """Return a sample account balance for demonstration purposes."""
+    return 15000.0
+
+
+result = agent.run("What is the balance of account 123?")
+
+print(result.output)
+print(result.usage)
+```
+
+## Roadmap
+
+Each milestone builds on a smaller working library. Everything below is planned.
+
+| Milestone | Focus | Planned capabilities |
+| --- | --- | --- |
+| **v0.1** | SDK foundation | Python package setup, public interface, message types, model protocol, mock provider, basic execution loop |
+| **v0.2** | Tool-capable agents | OpenAI and Gemini adapters, conversation history, tool registration, schema generation, argument validation, automatic tool execution, structured outputs |
+| **v0.3** | Reliable execution | Async execution, bounded concurrency, streaming, error hierarchy, retries, timeouts, cancellation, token and cost accounting |
+| **v0.4** | Durable execution | SQLite persistence, checkpoints, crash recovery, human approval, pause and resume |
+| **v0.5** | Infrastructure integrations | MCP client support, PostgreSQL persistence, OpenTelemetry tracing, evaluation framework |
+| **v1.0** | Public release | CLI, documentation website, reproducible benchmarks, PyPI publication, technical articles |
+
+The first useful SDK target is v0.2. Later milestones extend its execution guarantees and integrations.
+
+## Reliability demonstration
+
+The central experiment will be a workflow that survives a process crash:
+
+1. Run a ten-step workflow and persist completed checkpoints.
+2. Deliberately crash the process after step seven has been checkpointed.
+3. Restart and restore the saved execution state.
+4. Resume steps eight through ten, reusing checkpointed results.
+
+We will measure duplicate model requests, recovery latency, token consumption, and repeated tool executions.
+
+Checkpointing alone does **not** guarantee exactly-once execution of external side effects. A process can fail after a tool changes an external system but before its result is persisted. Recovery will need explicit idempotency mechanisms and documented behavior for that failure window. Model requests whose results were not checkpointed may also be repeated.
+
+These are design goals to validate through failure experiments, not guarantees the project currently provides.
+
+## Planned stack
+
+Dependencies will be introduced when a milestone needs them.
+
+| Purpose | Technology |
+| --- | --- |
+| Language | Python 3.13 |
+| Package management and build | uv, Hatchling |
+| Validation and networking | Pydantic, HTTPX |
+| Asynchronous execution | asyncio |
+| Type checking and linting | Pyright, Ruff |
+| Testing | pytest, pytest-asyncio, Hypothesis |
+| Model providers | OpenAI, Google Gemini |
+| Tool protocol | Official MCP Python SDK |
+| Persistence | SQLite initially; PostgreSQL later |
+| Observability | OpenTelemetry |
+| Documentation | MkDocs |
+| CI and distribution | GitHub Actions, PyPI |
+
+The initial scope is a Python library. FastAPI, React, Docker, and Kubernetes are outside that scope; a hosted execution service would be a separate future direction.
+
+## Getting started
+
+There are no installation or execution commands yet. Our first implementation steps are:
+
+1. Learn how modules, packages, imports, and virtual environments work.
+2. Create a minimal Python package with uv and Hatchling.
+3. Expose a small public interface and import it from a separate example.
+4. Define message types and a model interface.
+5. Use a deterministic mock model to build and test the first execution loop before connecting to a live provider.
+
+## Architectural references
+
+We will study these projects to understand established SDK design and its trade-offs:
+
+- [Pydantic AI](https://github.com/pydantic/pydantic-ai) — agent abstractions, model adapters, typed outputs, tools, and testing.
+- [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) — runners, lifecycle management, tool dispatch, sessions, and tracing.
+- [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) — protocol interfaces, transports, and client-server communication.
+
+Genuine bugs or improvements discovered during this work are opportunities to contribute upstream.
+
+## License
+
+MIT is the intended license. A `LICENSE` file will be added during package setup.
