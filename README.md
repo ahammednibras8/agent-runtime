@@ -123,7 +123,21 @@ uv build
 
 This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Build output and virtual environments are ignored by Git; `uv.lock` is committed to keep the development dependency resolution consistent.
 
-Automated tests and CI are not configured yet. We will establish those checks before implementing the execution loop with a deterministic mock model.
+## Development checks
+
+After `uv sync --locked`, run the lint, formatting, and type checks:
+
+```bash
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked pyright
+```
+
+To apply formatting changes locally, run `uv run --locked ruff format .` and review the diff.
+
+The [CI workflow](.github/workflows/ci.yml) is configured to run these checks and build the distributions on Ubuntu with Python 3.15 for pushes to `main` and pull requests.
+
+pytest is installed and configured to discover tests in `tests/`, but no tests have been written yet. `uv run --locked pytest` currently exits with code 5 (no tests collected). CI will run pytest once the first behavior tests are added; it does not currently verify runtime behavior or compatibility with Python 3.13 and 3.14.
 
 ## Architectural references
 
