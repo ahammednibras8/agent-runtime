@@ -8,9 +8,9 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 ## Status
 
-**Planning stage.** This repository currently contains this README only. There is no working SDK, installable release, or implemented recovery mechanism yet. The project name and public API are provisional.
+**Early development.** The Python package can be installed locally, imported, and built into a wheel and source distribution. Agent execution, model integrations, and recovery are not implemented, and there is no published release. The project name and public API are provisional.
 
-We are starting from zero and building incrementally. The first checkpoint is understanding Python packages, imports, and how another developer can install and use our code.
+We are building incrementally, starting with packaging and imports before implementing the execution infrastructure.
 
 ## Why build this?
 
@@ -51,7 +51,7 @@ print(result.usage)
 
 ## Roadmap
 
-Each milestone builds on a smaller working library. Everything below is planned.
+Each milestone builds on a smaller working library. Package setup for v0.1 is in place; the remaining capabilities are planned.
 
 | Milestone | Focus | Planned capabilities |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ Dependencies will be introduced when a milestone needs them.
 
 | Purpose | Technology |
 | --- | --- |
-| Language | Python 3.13 |
+| Language | Python 3.15 for development; intended minimum Python 3.13 |
 | Package management and build | uv, Hatchling |
 | Validation and networking | Pydantic, HTTPX |
 | Asynchronous execution | asyncio |
@@ -102,13 +102,28 @@ The initial scope is a Python library. FastAPI, React, Docker, and Kubernetes ar
 
 ## Getting started
 
-There are no installation or execution commands yet. Our first implementation steps are:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository and create the development environment:
 
-1. Learn how modules, packages, imports, and virtual environments work.
-2. Create a minimal Python package with uv and Hatchling.
-3. Expose a small public interface and import it from a separate example.
-4. Define message types and a model interface.
-5. Use a deterministic mock model to build and test the first execution loop before connecting to a live provider.
+```bash
+git clone https://github.com/ahammednibras8/agent-runtime.git
+cd agent-runtime
+uv sync --locked
+uv run python -c "import agent_runtime; print(agent_runtime.__file__)"
+```
+
+The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` and installs the package in editable mode, so imports use the source files in `src/agent_runtime`. It can download the selected interpreter if needed. The import command verifies the package setup; there is no agent API to run yet.
+
+`pyproject.toml` declares Python 3.13 or newer. Installation has been verified on Python 3.15; compatibility with 3.13 and 3.14 remains to be tested.
+
+To build distributable artifacts:
+
+```bash
+uv build
+```
+
+This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Build output and virtual environments are ignored by Git; `uv.lock` is committed to keep the development dependency resolution consistent.
+
+Automated tests and CI are not configured yet. We will establish those checks before implementing the execution loop with a deterministic mock model.
 
 ## Architectural references
 
@@ -122,4 +137,4 @@ Genuine bugs or improvements discovered during this work are opportunities to co
 
 ## License
 
-MIT is the intended license. A `LICENSE` file will be added during package setup.
+Licensed under the [MIT License](LICENSE).

@@ -1,1 +1,30 @@
+# Local scratch files
 /temp/
+
+# Virtual environment
+/.venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Package build output
+/build/
+/dist/
+*.egg-info/
+
+# Test, lint, and coverage output
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/htmlcov/
+/coverage.xml
+
+# Local environment settings and credentials
+.env
+.env.*
+!.env.example
+
+# macOS metadata
+.DS_Store
