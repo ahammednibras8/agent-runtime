@@ -14,7 +14,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
+`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. Each run calls the model once and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -119,19 +119,40 @@ The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` an
 
 `pyproject.toml` declares Python 3.13 or newer. The tests passed locally on Python 3.13, 3.14, and 3.15.
 
-Try one run with the local mock model:
+### Continue or branch a conversation
+
+Your application chooses which conversation to continue. This offline example asks two independent follow-up questions about the same plan.
 
 ```bash
 uv run --locked python - <<'PY'
 from agent_runtime import Agent
+from agent_runtime.messages import Role
 from agent_runtime.models import MockModel
 
-agent = Agent(MockModel("Hi there!"), system_prompt="Be concise.")
-result = agent.run("Hello")
-print(result.output)  # Hi there!
-print([message.role.value for message in result.messages])  # ['system', 'user', 'assistant']
+model = MockModel("OK")
+agent = Agent(model, system_prompt="Be concise.")
+
+first = agent.run("Plan a trip to Kochi.")
+costs = agent.run("What will it cost?", message_history=first.messages)
+dates = agent.run("When should I go?", message_history=first.messages)
+
+for request in model.requests:
+    print([m.content for m in request if m.role is Role.USER])
+# ['Plan a trip to Kochi.']
+# ['Plan a trip to Kochi.', 'What will it cost?']
+# ['Plan a trip to Kochi.', 'When should I go?']
 PY
 ```
+
+Both follow-ups start from `first.messages`. To include the cost discussion in the third request, use `message_history=costs.messages` instead. Each result already contains the full transcript, including the latest assistant reply. Combining it with earlier results would repeat messages.
+
+`MockModel` always replies with `"OK"`. The example prints just the user messages from each recorded request so you can see which questions reached the model. Sending history does not guarantee that a model will recall facts correctly.
+
+The agent keeps no conversation state between calls. Omitting `message_history` or passing an empty sequence starts fresh. Pass a trusted application-owned sequence of `Message` objects, such as a list or tuple. The runner snapshots it before calling the model and leaves it unchanged even if the call fails. Applications must validate untrusted client data before constructing messages.
+
+History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
+
+### Build distributions
 
 To build distributable artifacts:
 

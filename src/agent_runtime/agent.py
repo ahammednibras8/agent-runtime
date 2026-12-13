@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from agent_runtime.messages import Message, Role
@@ -19,13 +20,33 @@ class Agent:
         self._model = model
         self._system_prompt = system_prompt
 
-    def run(self, prompt: str) -> RunResult:
-        messages: list[Message] = []
-        if self._system_prompt is not None:
-            messages.append(Message(role=Role.SYSTEM, content=self._system_prompt))
-        messages.append(Message(role=Role.USER, content=prompt))
+    def run(
+        self,
+        prompt: str,
+        *,
+        message_history: Sequence[Message] | None = None,
+    ) -> RunResult:
+        """Run once with an optional caller-owned conversation history."""
+        history = () if message_history is None else tuple(message_history)
 
-        inputs = tuple(messages)
+        for index, message in enumerate(history):
+            if message.role is Role.SYSTEM and index != 0:
+                raise ValueError("History supports only one leading system message")
+
+        if history and history[0].role is Role.SYSTEM:
+            if (
+                self._system_prompt is not None
+                and history[0].content != self._system_prompt
+            ):
+                raise ValueError(
+                    "History system prompt conflicts with Agent system prompt"
+                )
+        elif self._system_prompt is not None:
+            history = (
+                Message(role=Role.SYSTEM, content=self._system_prompt),
+            ) + history
+
+        inputs = history + (Message(role=Role.USER, content=prompt),)
         response = self._model.generate(inputs)
 
         if response.role is not Role.ASSISTANT:
