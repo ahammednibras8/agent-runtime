@@ -14,7 +14,9 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. Each run calls the model once and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
+`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. Each run calls the model once and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation.
+
+You can [register Python functions, inspect their input schemas, and validate tool arguments](#register-and-validate-tools) locally. Automatic tool execution in `Agent.run()`, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -27,7 +29,7 @@ This project has two goals:
 
 We will implement the core execution loop ourselves, without depending on an existing agent framework.
 
-## Proposed tool usage
+## Planned automatic tool execution
 
 The following illustrates a possible future API. It is not runnable today, and the interface will evolve as we build the library.
 
@@ -151,6 +153,42 @@ Both follow-ups start from `first.messages`. To include the cost discussion in t
 The agent keeps no conversation state between calls. Omitting `message_history` or passing an empty sequence starts fresh. Pass a trusted application-owned sequence of `Message` objects, such as a list or tuple. The runner snapshots it before calling the model and leaves it unchanged even if the call fails. Applications must validate untrusted client data before constructing messages.
 
 History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
+
+### Register and validate tools
+
+`@agent.tool` registers a function by name on one agent. `tool_schema()` describes the inputs as JSON Schema. To check a specific set of inputs, pass a decoded dictionary of named arguments to `validate_tool_args()`. All three operations work offline without calling the tool or the model.
+
+```bash
+uv run --locked python - <<'PY'
+from agent_runtime import Agent
+from agent_runtime.models import MockModel
+
+agent = Agent(MockModel("OK"))
+
+@agent.tool
+def multiply(value: int, factor: int = 2) -> int:
+    return value * factor
+
+print(agent.tool_schema("multiply")["required"])
+# ['value']
+
+print(agent.validate_tool_args("multiply", {"value": 4}))
+# {'value': 4, 'factor': 2}
+
+print(agent.validate_tool_args("multiply", {"value": 4, "factor": 0}))
+# {'value': 4, 'factor': 0}
+
+try:
+    agent.validate_tool_args("multiply", {"value": True})
+except ValueError as error:
+    print(error)
+# Invalid argument 'value'
+PY
+```
+
+Validation returns a new dictionary and leaves the caller's input unchanged. Only omitted arguments receive their defaults, so an explicit `factor=0` stays zero. Strict validation rejects both `True` and `"4"` for an `int` parameter.
+
+Tools can use positional-or-keyword and keyword-only parameters annotated with `int`, `float`, `str`, or `bool`. An unknown tool raises `KeyError`. Unsupported signatures, missing required arguments, and unexpected names raise `TypeError`. A value that fails validation raises `ValueError` naming the argument.
 
 ### Build distributions
 
