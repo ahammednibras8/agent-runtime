@@ -14,7 +14,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. Live providers, tool execution, resource limits, usage accounting, and recovery are planned.
+`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` connects the runner to the OpenAI Responses API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -140,6 +140,34 @@ uv build
 ```
 
 This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Build output and virtual environments are ignored by Git; `uv.lock` is committed to keep the development dependency resolution consistent.
+
+### Run with OpenAI
+
+Set `OPENAI_API_KEY` in your environment and set `OPENAI_MODEL` to a Responses API model identifier available to your project. With both set, this example makes a live request that may incur usage charges.
+
+```bash
+uv run --locked python - <<'PY'
+import os
+
+import httpx
+
+from agent_runtime import Agent
+from agent_runtime.providers.openai import OpenAIModel
+
+with httpx.Client(timeout=30.0) as client:
+    model = OpenAIModel(
+        model_name=os.environ["OPENAI_MODEL"],
+        api_key=os.environ["OPENAI_API_KEY"],
+        client=client,
+    )
+    result = Agent(model, system_prompt="Be concise.").run("What is an HTTP adapter?")
+    print(result.output)
+PY
+```
+
+The caller owns the HTTPX client, and the `with` block closes it. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) applies to network operations. The adapter accepts completed text replies, skips reasoning items, and raises `ValueError` for refusals, incomplete or failed responses, unsupported output such as tool calls, and malformed payloads. It propagates HTTPX errors and adds no retries.
+
+The test suite uses `httpx.MockTransport` to inspect requests and supply responses locally. These tests run without credentials or network access. The live example is a separate smoke test for credentials, model access, and communication with the API.
 
 ## Development checks
 
