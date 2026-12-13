@@ -1,3 +1,4 @@
+import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -28,6 +29,42 @@ class Agent:
             raise ValueError(f"Tool {name!r} is already registered")
         self._tools[name] = func
         return func
+
+    def tool_schema(self, name: str) -> dict[str, object]:
+        """Describe a registered tool's inputs without calling it."""
+        func = self._tools.get(name)
+        if func is None:
+            raise KeyError(f"Tool {name!r} is not registered")
+        signature = inspect.signature(func)
+        types = {int: "integer", str: "string", float: "number", bool: "boolean"}
+        properties: dict[str, dict[str, str]] = {}
+        required: list[str] = []
+
+        for param in signature.parameters.values():
+            if param.kind not in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                raise TypeError(
+                    f"Unsupported {param.kind.description} parameter {param.name!r}"
+                )
+
+            try:
+                schema_type = types[param.annotation]
+            except (KeyError, TypeError):
+                raise TypeError(f"Unsupported annotation for {param.name!r}") from None
+
+            properties[param.name] = {"type": schema_type}
+
+            if param.default is inspect.Parameter.empty:
+                required.append(param.name)
+
+        return {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": False,
+        }
 
     def run(
         self,
