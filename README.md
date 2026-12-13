@@ -8,9 +8,11 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 ## Status
 
-**Early development.** The Python package can be installed locally, imported, and built into a wheel and source distribution. Agent execution, model integrations, and recovery are not implemented, and there is no published release. The project name and public API are provisional.
+**Early development.** The Python package can be installed locally, imported, and built into a wheel and source distribution. The agent runner, live provider integrations, and recovery are planned. There is no published release, and the project name and public API are provisional.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
+
+`agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
 ## Why build this?
 
@@ -111,9 +113,22 @@ uv sync --locked
 uv run python -c "import agent_runtime; print(agent_runtime.__file__)"
 ```
 
-The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` and installs the package in editable mode, so imports use the source files in `src/agent_runtime`. It can download the selected interpreter if needed. The import command verifies the package setup; there is no agent API to run yet.
+The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` and installs the package in editable mode, so imports use the source files in `src/agent_runtime`. It can download the selected interpreter if needed.
 
-`pyproject.toml` declares Python 3.13 or newer. The message tests passed locally on Python 3.13, 3.14, and 3.15.
+`pyproject.toml` declares Python 3.13 or newer. The tests passed locally on Python 3.13, 3.14, and 3.15.
+
+Try the mock model directly:
+
+```bash
+uv run --locked python - <<'PY'
+from agent_runtime.messages import Message, Role
+from agent_runtime.models import MockModel
+
+model = MockModel("Hi there!")
+reply = model.generate([Message(role=Role.USER, content="Hello")])
+print(reply.role, reply.content)  # assistant Hi there!
+PY
+```
 
 To build distributable artifacts:
 
