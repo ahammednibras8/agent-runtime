@@ -14,7 +14,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` connects the runner to the OpenAI Responses API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
+`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation. Tool execution, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -168,6 +168,40 @@ PY
 The caller owns the HTTPX client, and the `with` block closes it. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) applies to network operations. The adapter accepts completed text replies, skips reasoning items, and raises `ValueError` for refusals, incomplete or failed responses, unsupported output such as tool calls, and malformed payloads. It propagates HTTPX errors and adds no retries.
 
 The test suite uses `httpx.MockTransport` to inspect requests and supply responses locally. These tests run without credentials or network access. The live example is a separate smoke test for credentials, model access, and communication with the API.
+
+### Run with Gemini
+
+Set `GEMINI_API_KEY` in your environment and set `GEMINI_MODEL` to a model identifier supported by Interactions v1 and available to your project. With both set, this example makes a live request that may incur usage charges.
+
+```bash
+uv run --locked python - <<'PY'
+import os
+
+import httpx
+
+from agent_runtime import Agent
+from agent_runtime.providers.gemini import GeminiModel
+
+with httpx.Client(timeout=30.0) as client:
+    model = GeminiModel(
+        model_name=os.environ["GEMINI_MODEL"],
+        api_key=os.environ["GEMINI_API_KEY"],
+        client=client,
+    )
+    result = Agent(model, system_prompt="Be concise.").run("What is an HTTP adapter?")
+    print(result.output)
+PY
+```
+
+The adapter uses `POST https://generativelanguage.googleapis.com/v1/interactions` with `x-goog-api-key` authentication. It follows the [stable v1 REST reference](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1), whose examples omit `Api-Revision`; the adapter adds no dated revision header. Each request sets `store=false` and sends the supplied messages without a server-side conversation ID.
+
+One optional leading system message becomes `system_instruction`. Later or additional system messages raise `ValueError` before a request is sent. User and assistant messages become ordered `user_input` and `model_output` steps. Message text, including empty strings and whitespace, is preserved, and the caller's messages remain unchanged.
+
+Only completed interactions containing answer text are accepted. The adapter joins `text` parts from `model_output` steps in order and skips `thought` steps. Invalid JSON, malformed answer data, missing answer text, other statuses, and unsupported steps or content such as tool calls and media raise `ValueError`. A present empty text string is valid.
+
+The caller owns the client and closes it through the `with` block. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) limits individual network operations; it is not a total deadline for the agent run. The adapter disables redirects, propagates HTTPX failures, and adds no retries. A caller-configured transport can have its own retry policy.
+
+Verification is offline: `httpx.MockTransport` tests exercise request translation, response validation, `Agent` integration, and failure behavior without credentials or network access. Live Gemini API behavior has not been verified; the example above is an optional separate smoke test.
 
 ## Development checks
 
