@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Early development.** The Python package can be installed locally, imported, and built into a wheel and source distribution. Agent execution, model integrations, and recovery are not implemented, and there is no published release. The project name and public API are provisional.
 
-We are building incrementally, starting with packaging and imports before implementing the execution infrastructure.
+The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
 ## Why build this?
 
@@ -113,7 +113,7 @@ uv run python -c "import agent_runtime; print(agent_runtime.__file__)"
 
 The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` and installs the package in editable mode, so imports use the source files in `src/agent_runtime`. It can download the selected interpreter if needed. The import command verifies the package setup; there is no agent API to run yet.
 
-`pyproject.toml` declares Python 3.13 or newer. Installation has been verified on Python 3.15; compatibility with 3.13 and 3.14 remains to be tested.
+`pyproject.toml` declares Python 3.13 or newer. The message tests passed locally on Python 3.13, 3.14, and 3.15.
 
 To build distributable artifacts:
 
@@ -125,19 +125,18 @@ This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Bu
 
 ## Development checks
 
-After `uv sync --locked`, run the lint, formatting, and type checks:
+After `uv sync --locked`, run the development checks:
 
 ```bash
 uv run --locked ruff check .
 uv run --locked ruff format --check .
 uv run --locked pyright
+uv run --locked pytest
 ```
 
 To apply formatting changes locally, run `uv run --locked ruff format .` and review the diff.
 
 The [CI workflow](.github/workflows/ci.yml) is configured to run these checks and build the distributions on Ubuntu with Python 3.15 for pushes to `main` and pull requests.
-
-pytest is installed and configured to discover tests in `tests/`, but no tests have been written yet. `uv run --locked pytest` currently exits with code 5 (no tests collected). CI will run pytest once the first behavior tests are added; it does not currently verify runtime behavior or compatibility with Python 3.13 and 3.14.
 
 ## Architectural references
 
