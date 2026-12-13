@@ -1,0 +1,360 @@
+import json
+
+import httpx
+import pytest
+
+from agent_runtime import Agent, RunResult
+from agent_runtime.messages import Message, Role
+from agent_runtime.providers.gemini import GeminiModel
+
+
+def test_request_translation_and_authentication_failure() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            401,
+            json={"error": {"message": "Unauthorized"}},
+        )
+
+    messages = [
+        Message(role=Role.SYSTEM, content=" Be concise. "),
+        Message(role=Role.USER, content="Hello\n"),
+        Message(role=Role.ASSISTANT, content=""),
+        Message(role=Role.USER, content="Continue"),
+    ]
+    original = tuple(messages)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=10.0,
+    ) as client:
+        model = GeminiModel(
+            "test-model",
+            api_key="dummy-key",
+            client=client,
+        )
+
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            model.generate(messages)
+
+        assert raised.value.response.status_code == 401
+        assert not client.is_closed
+
+    assert tuple(messages) == original
+    assert len(requests) == 1
+
+    request = requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == (
+        "https://generativelanguage.googleapis.com/v1/interactions"
+    )
+    assert request.headers["x-goog-api-key"] == "dummy-key"
+    assert request.headers["content-type"] == "application/json"
+    assert "api-revision" not in request.headers
+    assert json.loads(request.content) == {
+        "model": "test-model",
+        "system_instruction": " Be concise. ",
+        "input": [
+            {
+                "type": "user_input",
+                "content": [{"type": "text", "text": "Hello\n"}],
+            },
+            {
+                "type": "model_output",
+                "content": [{"type": "text", "text": ""}],
+            },
+            {
+                "type": "user_input",
+                "content": [{"type": "text", "text": "Continue"}],
+            },
+        ],
+        "store": False,
+    }
+
+
+def _model_output(*parts: dict[str, object]) -> dict[str, object]:
+    return {"type": "model_output", "content": list(parts)}
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        pytest.param(
+            [
+                {
+                    "type": "thought",
+                    "summary": [{"type": "text", "text": "Not answer text."}],
+                },
+                _model_output(
+                    {"type": "text", "text": "  Hello"},
+                    {"type": "text", "text": ", world"},
+                ),
+                _model_output({"type": "text", "text": "!\n"}),
+            ],
+            "  Hello, world!\n",
+            id="ordered-answer-excludes-thought",
+        ),
+        pytest.param(
+            [_model_output({"type": "text", "text": ""})],
+            "",
+            id="present-empty-text",
+        ),
+    ],
+)
+def test_agent_returns_completed_text(steps: list[object], expected: str) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "completed", "steps": steps})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        result = Agent(model, system_prompt="Be concise.").run("Hi")
+        assert not client.is_closed
+
+    assert len(requests) == 1
+    assert result == RunResult(
+        output=expected,
+        messages=(
+            Message(role=Role.SYSTEM, content="Be concise."),
+            Message(role=Role.USER, content="Hi"),
+            Message(role=Role.ASSISTANT, content=expected),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "in_progress",
+        "requires_action",
+        "failed",
+        "cancelled",
+        "incomplete",
+        "requires_continuation",
+        "unknown",
+        None,
+    ],
+)
+def test_rejects_non_completed_interaction(status: str | None) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": status,
+                "steps": [_model_output({"type": "text", "text": "Partial answer"})],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(ValueError, match="completed Gemini interaction"):
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        pytest.param([], "response must be an object", id="non-object-root"),
+        pytest.param({}, "completed Gemini interaction", id="missing-status"),
+        pytest.param(
+            {"status": "completed"}, "steps must be an array", id="missing-steps"
+        ),
+        pytest.param(
+            {"status": "completed", "steps": {}},
+            "steps must be an array",
+            id="non-array-steps",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": []},
+            "no answer text",
+            id="no-steps",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": [{"type": "thought"}]},
+            "no answer text",
+            id="thought-only",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": [None]},
+            "step must be an object",
+            id="non-object-step",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": [{"type": "model_output"}]},
+            "content must be an array",
+            id="missing-content",
+        ),
+        pytest.param(
+            {
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [42]}],
+            },
+            "content part must be an object",
+            id="non-object-content-part",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": [_model_output({"type": "text"})]},
+            "text field must be a string",
+            id="missing-text",
+        ),
+        pytest.param(
+            {
+                "status": "completed",
+                "steps": [_model_output({"type": "text", "text": 42})],
+            },
+            "text field must be a string",
+            id="non-string-text",
+        ),
+        pytest.param(
+            {
+                "status": "completed",
+                "steps": [
+                    _model_output(
+                        {"type": "text", "text": "Partial answer"},
+                        {"type": "image", "mime_type": "image/png", "data": "AA=="},
+                    )
+                ],
+            },
+            "Unsupported Gemini content part",
+            id="media-after-text",
+        ),
+        pytest.param(
+            {
+                "status": "completed",
+                "steps": [
+                    _model_output({"type": "text", "text": "Partial answer"}),
+                    {
+                        "type": "function_call",
+                        "id": "call-1",
+                        "name": "lookup",
+                        "arguments": dict[str, object](),
+                    },
+                ],
+            },
+            "Unsupported Gemini step",
+            id="tool-call-after-text",
+        ),
+        pytest.param(
+            {"status": "completed", "steps": [{"type": "unexpected"}]},
+            "Unsupported Gemini step",
+            id="unknown-step",
+        ),
+    ],
+)
+def test_rejects_unusable_response(body: object, error: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(ValueError, match=error):
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+
+def test_rejects_invalid_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not JSON")
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(ValueError, match="invalid JSON"):
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [429, 503, None],
+    ids=["rate-limit", "unavailable", "timeout"],
+)
+def test_http_failure_propagates_without_retrying(
+    status_code: int | None,
+) -> None:
+    requests: list[httpx.Request] = []
+    timeout = httpx.ReadTimeout("Simulated read timeout")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(204)
+        if status_code is None:
+            raise timeout
+        return httpx.Response(status_code, content=b"Upstream error")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+
+        with pytest.raises(httpx.HTTPError) as raised:
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+        if status_code is None:
+            assert raised.value is timeout
+        else:
+            assert isinstance(raised.value, httpx.HTTPStatusError)
+            assert raised.value.response.status_code == status_code
+
+        assert len(requests) == 1
+        assert client.get("https://example.test/health").status_code == 204
+
+
+def test_redirect_is_not_followed_when_client_enables_redirects() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                307,
+                headers={"Location": "https://redirect.example.test/target"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "steps": [_model_output({"type": "text", "text": "Redirected"})],
+            },
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        follow_redirects=True,
+    ) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+        assert raised.value.response.status_code == 307
+        assert not client.is_closed
+
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        pytest.param((Role.USER, Role.SYSTEM), id="late-system"),
+        pytest.param((Role.SYSTEM, Role.SYSTEM), id="multiple-systems"),
+    ],
+)
+def test_invalid_system_placement_fails_before_request(
+    roles: tuple[Role, ...],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Invalid messages must not reach the transport")
+
+    messages = [Message(role=role, content="Text") for role in roles]
+    original = tuple(messages)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+
+        with pytest.raises(ValueError, match="one leading system message"):
+            model.generate(messages)
+
+        assert not client.is_closed
+
+    assert tuple(messages) == original

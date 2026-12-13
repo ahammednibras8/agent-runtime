@@ -1,0 +1,118 @@
+from collections.abc import Sequence
+from typing import cast
+
+import httpx
+
+from agent_runtime.messages import Message, Role
+
+
+class GeminiModel:
+    """Send synchronous text requests to the Gemini Interactions v1 API.
+
+    Accept one optional system message at the beginning.
+    The caller owns the supplied HTTPX client.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        api_key: str,
+        client: httpx.Client,
+    ) -> None:
+        self._model_name = model_name
+        self._api_key = api_key
+        self._client = client
+
+    def generate(self, messages: Sequence[Message]) -> Message:
+        steps: list[dict[str, object]] = []
+        payload: dict[str, object] = {
+            "model": self._model_name,
+            "input": steps,
+            "store": False,
+        }
+
+        for index, message in enumerate(messages):
+            if message.role is Role.SYSTEM:
+                if index != 0:
+                    raise ValueError("Gemini supports only one leading system message")
+                payload["system_instruction"] = message.content
+                continue
+
+            if message.role is Role.USER:
+                step_type = "user_input"
+            elif message.role is Role.ASSISTANT:
+                step_type = "model_output"
+            else:
+                raise ValueError(f"Unsupported message role: {message.role!r}")
+
+            steps.append(
+                {
+                    "type": step_type,
+                    "content": [{"type": "text", "text": message.content}],
+                }
+            )
+
+        response = self._client.post(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": self._api_key},
+            json=payload,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+
+        try:
+            body: object = response.json()
+        except ValueError as exc:
+            raise ValueError("Gemini response contains invalid JSON") from exc
+
+        return Message(role=Role.ASSISTANT, content=_extract_text(body))
+
+
+def _require_object(value: object, field: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return cast(dict[str, object], value)
+
+
+def _require_array(value: object, field: str) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be an array")
+    return cast(list[object], value)
+
+
+def _extract_text(payload: object) -> str:
+    body = _require_object(payload, "Gemini response")
+
+    if body.get("status") != "completed":
+        raise ValueError("Expected a completed Gemini interaction")
+
+    chunks: list[str] = []
+
+    for raw_step in _require_array(body.get("steps"), "Gemini steps"):
+        step = _require_object(raw_step, "Gemini step")
+        step_type = step.get("type")
+
+        if step_type == "thought":
+            continue
+        if step_type != "model_output":
+            raise ValueError("Unsupported Gemini step")
+
+        for raw_part in _require_array(
+            step.get("content"), "Gemini model output content"
+        ):
+            part = _require_object(raw_part, "Gemini content part")
+
+            if part.get("type") != "text":
+                raise ValueError("Unsupported Gemini content part")
+
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise ValueError("Gemini text field must be a string")
+
+            chunks.append(text)
+
+    if not chunks:
+        raise ValueError("Gemini response has no answer text")
+
+    return "".join(chunks)
