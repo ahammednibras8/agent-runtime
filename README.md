@@ -8,11 +8,13 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 ## Status
 
-**Early development.** The Python package can be installed locally, imported, and built into a wheel and source distribution. The agent runner, live provider integrations, and recovery are planned. There is no published release, and the project name and public API are provisional.
+**Early development.** The Python package can be installed locally and built into a wheel and source distribution. There is no published release, and the project name and public API are provisional.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
+
+`Agent.run()` starts a fresh conversation, calls the supplied model once, and returns a frozen `RunResult` with the assistant's text and the full transcript. Live providers, tool execution, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -25,7 +27,7 @@ This project has two goals:
 
 We will implement the core execution loop ourselves, without depending on an existing agent framework.
 
-## Proposed usage
+## Proposed tool usage
 
 The following illustrates a possible future API. It is not runnable today, and the interface will evolve as we build the library.
 
@@ -53,11 +55,11 @@ print(result.usage)
 
 ## Roadmap
 
-Each milestone builds on a smaller working library. Package setup for v0.1 is in place; the remaining capabilities are planned.
+The v0.1 foundation includes the Python package, message types, model protocol, mock provider, and one-turn runner.
 
 | Milestone | Focus | Planned capabilities |
 | --- | --- | --- |
-| **v0.1** | SDK foundation | Python package setup, public interface, message types, model protocol, mock provider, basic execution loop |
+| **v0.1** | SDK foundation | Python package setup, public interface, message types, model protocol, mock provider, one-turn execution |
 | **v0.2** | Tool-capable agents | OpenAI and Gemini adapters, conversation history, tool registration, schema generation, argument validation, automatic tool execution, structured outputs |
 | **v0.3** | Reliable execution | Async execution, bounded concurrency, streaming, error hierarchy, retries, timeouts, cancellation, token and cost accounting |
 | **v0.4** | Durable execution | SQLite persistence, checkpoints, crash recovery, human approval, pause and resume |
@@ -117,16 +119,17 @@ The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` an
 
 `pyproject.toml` declares Python 3.13 or newer. The tests passed locally on Python 3.13, 3.14, and 3.15.
 
-Try the mock model directly:
+Try one run with the local mock model:
 
 ```bash
 uv run --locked python - <<'PY'
-from agent_runtime.messages import Message, Role
+from agent_runtime import Agent
 from agent_runtime.models import MockModel
 
-model = MockModel("Hi there!")
-reply = model.generate([Message(role=Role.USER, content="Hello")])
-print(reply.role, reply.content)  # assistant Hi there!
+agent = Agent(MockModel("Hi there!"), system_prompt="Be concise.")
+result = agent.run("Hello")
+print(result.output)  # Hi there!
+print([message.role.value for message in result.messages])  # ['system', 'user', 'assistant']
 PY
 ```
 
