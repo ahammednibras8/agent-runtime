@@ -2,6 +2,8 @@ import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from pydantic import TypeAdapter, ValidationError
+
 from agent_runtime.messages import Message, Role
 from agent_runtime.models import Model
 
@@ -30,8 +32,8 @@ class Agent:
         self._tools[name] = func
         return func
 
-    def tool_schema(self, name: str) -> dict[str, object]:
-        """Describe a registered tool's inputs without calling it."""
+    def _tool_spec(self, name: str) -> tuple[inspect.Signature, dict[str, object]]:
+        """Inspect a registered tool and describe its inputs."""
         func = self._tools.get(name)
         if func is None:
             raise KeyError(f"Tool {name!r} is not registered")
@@ -59,12 +61,17 @@ class Agent:
             if param.default is inspect.Parameter.empty:
                 required.append(param.name)
 
-        return {
+        return signature, {
             "type": "object",
             "properties": properties,
             "required": required,
             "additionalProperties": False,
         }
+
+    def tool_schema(self, name: str) -> dict[str, object]:
+        """Describe a registered tool's inputs without calling it."""
+        _, schema = self._tool_spec(name)
+        return schema
 
     def run(
         self,
@@ -105,3 +112,25 @@ class Agent:
             output=response.content,
             messages=inputs + (response,),
         )
+
+    def validate_tool_args(
+        self, name: str, arguments: dict[str, object]
+    ) -> dict[str, object]:
+        """Validate arguments without executing the tool."""
+        signature, _ = self._tool_spec(name)
+
+        bound = signature.bind(**arguments)
+        bound.apply_defaults()
+
+        validated: dict[str, object] = {}
+
+        for key, value in bound.arguments.items():
+            annotation = signature.parameters[key].annotation
+            adapter = TypeAdapter[object](annotation)
+
+            try:
+                validated[key] = adapter.validate_python(value, strict=True)
+            except ValidationError as exc:
+                raise ValueError(f"Invalid argument {key!r}") from exc
+
+        return validated
