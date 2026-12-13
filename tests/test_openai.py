@@ -96,6 +96,29 @@ def _assistant_output(*parts: dict[str, object]) -> dict[str, object]:
     }
 
 
+def test_agent_sends_previous_turn_in_second_request() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        output = _assistant_output({"type": "output_text", "text": "  Hi\n"})
+        return httpx.Response(200, json={"status": "completed", "output": [output]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model, system_prompt="Be concise.")
+        first = agent.run("Hello")
+        agent.run("Continue", message_history=first.messages)
+
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["input"] == [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "  Hi\n"},
+        {"role": "user", "content": "Continue"},
+    ]
+
+
 @pytest.mark.parametrize(
     ("output", "expected"),
     [

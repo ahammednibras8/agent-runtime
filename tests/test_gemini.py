@@ -78,6 +78,30 @@ def _model_output(*parts: dict[str, object]) -> dict[str, object]:
     return {"type": "model_output", "content": list(parts)}
 
 
+def test_agent_sends_previous_turn_in_second_request() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        step = _model_output({"type": "text", "text": "  Hi\n"})
+        return httpx.Response(200, json={"status": "completed", "steps": [step]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model, system_prompt="Be concise.")
+        first = agent.run("Hello")
+        agent.run("Continue", message_history=first.messages)
+
+    assert len(requests) == 2
+    payload = json.loads(requests[1].content)
+    assert payload["system_instruction"] == "Be concise."
+    assert payload["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": "Hello"}]},
+        {"type": "model_output", "content": [{"type": "text", "text": "  Hi\n"}]},
+        {"type": "user_input", "content": [{"type": "text", "text": "Continue"}]},
+    ]
+
+
 @pytest.mark.parametrize(
     ("steps", "expected"),
     [
