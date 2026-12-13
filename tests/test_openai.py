@@ -1,0 +1,196 @@
+import json
+
+import httpx
+import pytest
+
+from agent_runtime import Agent, RunResult
+from agent_runtime.messages import Message, Role
+from agent_runtime.providers.openai import OpenAIModel
+
+
+def test_request_translation_and_authentication_failure() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(401, json={"error": {"message": "Unauthorized"}})
+
+    messages = [
+        Message(role=Role.SYSTEM, content=" Be concise. "),
+        Message(role=Role.USER, content="Hello\n"),
+        Message(role=Role.ASSISTANT, content=""),
+    ]
+    original = tuple(messages)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=10.0,
+    ) as client:
+        model = OpenAIModel(
+            "test-model",
+            api_key="dummy-key",
+            client=client,
+        )
+
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            model.generate(messages)
+
+        assert raised.value.response.status_code == 401
+        assert not client.is_closed
+
+    assert tuple(messages) == original
+    assert len(requests) == 1
+
+    request = requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.openai.com/v1/responses"
+    assert request.headers["authorization"] == "Bearer dummy-key"
+    assert request.headers["content-type"] == "application/json"
+    assert json.loads(request.content) == {
+        "model": "test-model",
+        "input": [
+            {"role": "system", "content": " Be concise. "},
+            {"role": "user", "content": "Hello\n"},
+            {"role": "assistant", "content": ""},
+        ],
+        "store": False,
+    }
+
+
+@pytest.mark.parametrize("status_code", [429, 503, None], ids=["429", "503", "timeout"])
+def test_http_failure_propagates_without_retrying(status_code: int | None) -> None:
+    attempts = 0
+    timeout = httpx.ReadTimeout("Simulated read timeout")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.method == "GET":
+            return httpx.Response(204)
+        attempts += 1
+        if status_code is None:
+            raise timeout
+        return httpx.Response(status_code, content=b"Upstream error")
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(httpx.HTTPError) as raised:
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+        if status_code is None:
+            assert raised.value is timeout
+        else:
+            assert isinstance(raised.value, httpx.HTTPStatusError)
+            assert raised.value.response.status_code == status_code
+
+        assert client.get("https://example.test/health").status_code == 204
+
+    assert attempts == 1
+
+
+def _assistant_output(*parts: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": list(parts),
+    }
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        pytest.param(
+            [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Reasoning."}],
+                },
+                _assistant_output(
+                    {"type": "output_text", "text": "  Hello"},
+                    {"type": "output_text", "text": ", world"},
+                ),
+                _assistant_output({"type": "output_text", "text": "!\n"}),
+            ],
+            "  Hello, world!\n",
+            id="ordered-text-after-reasoning",
+        ),
+        pytest.param(
+            [_assistant_output({"type": "output_text", "text": ""})],
+            "",
+            id="present-empty-text",
+        ),
+    ],
+)
+def test_agent_returns_completed_text(output: list[object], expected: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "completed", "output": output})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        result = Agent(model, system_prompt="Be concise.").run("Hi")
+        assert client.get("https://example.test/health").status_code == 200
+
+    assert result == RunResult(
+        output=expected,
+        messages=(
+            Message(role=Role.SYSTEM, content="Be concise."),
+            Message(role=Role.USER, content="Hi"),
+            Message(role=Role.ASSISTANT, content=expected),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "output", "error"),
+    [
+        ("failed", [], "failed"),
+        (
+            "incomplete",
+            [_assistant_output({"type": "output_text", "text": "partial"})],
+            "incomplete",
+        ),
+        ("completed", [], "no output_text"),
+        ("completed", {"type": "message"}, "output must be an array"),
+        (
+            "completed",
+            [_assistant_output({"type": "output_text", "text": 42})],
+            "text field must be a string",
+        ),
+        (
+            "completed",
+            [
+                _assistant_output(
+                    {"type": "output_text", "text": "partial"},
+                    {"type": "refusal", "refusal": "I can’t help with that."},
+                ),
+            ],
+            "refusal",
+        ),
+        (
+            "completed",
+            [
+                _assistant_output({"type": "output_text", "text": "partial"}),
+                {"type": "function_call", "name": "lookup", "arguments": "{}"},
+            ],
+            "Unsupported OpenAI output item",
+        ),
+    ],
+)
+def test_rejects_unusable_response(status: str, output: object, error: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": status, "output": output})
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(ValueError, match=error):
+            model.generate((Message(role=Role.USER, content="Hi"),))
+
+
+def test_rejects_invalid_json() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"not JSON")
+
+    with httpx.Client(transport=httpx.MockTransport(handler), timeout=10.0) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        with pytest.raises(ValueError, match="invalid JSON"):
+            model.generate((Message(role=Role.USER, content="Hi"),))
