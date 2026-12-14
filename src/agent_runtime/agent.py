@@ -134,3 +134,17 @@ class Agent:
                 raise ValueError(f"Invalid argument {key!r}") from exc
 
         return validated
+
+    def execute_tool(self, name: str, arguments: dict[str, object]) -> object:
+        """Validate arguments and execute a registered tool once."""
+        validated = self.validate_tool_args(name, arguments)
+        func = self._tools[name]
+
+        if (
+            inspect.iscoroutinefunction(func)
+            or inspect.isgeneratorfunction(func)
+            or inspect.isasyncgenfunction(func)
+        ):
+            raise TypeError(f"Tool {name!r} cannot be async or a generator")
+
+        return func(**validated)

@@ -16,7 +16,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. Each run calls the model once and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation.
 
-You can [register Python functions, inspect their input schemas, and validate tool arguments](#register-and-validate-tools) locally. Automatic tool execution in `Agent.run()`, resource limits, usage accounting, and recovery are planned.
+You can [register Python functions, inspect their input schemas, validate arguments, and execute tools locally](#register-validate-and-execute-tools). Automatic tool execution in `Agent.run()`, resource limits, usage accounting, and recovery are planned.
 
 ## Why build this?
 
@@ -154,9 +154,9 @@ The agent keeps no conversation state between calls. Omitting `message_history` 
 
 History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
 
-### Register and validate tools
+### Register, validate, and execute tools
 
-`@agent.tool` registers a function by name on one agent. `tool_schema()` describes the inputs as JSON Schema. To check a specific set of inputs, pass a decoded dictionary of named arguments to `validate_tool_args()`. All three operations work offline without calling the tool or the model.
+`@agent.tool` registers a function by name on one agent. `tool_schema()` describes the inputs as JSON Schema. Use `validate_tool_args()` to check a dictionary of named arguments without running the tool. Use `execute_tool()` to validate the arguments and call the function locally. Neither method calls the model.
 
 ```bash
 uv run --locked python - <<'PY'
@@ -166,7 +166,7 @@ from agent_runtime.models import MockModel
 agent = Agent(MockModel("OK"))
 
 @agent.tool
-def multiply(value: int, factor: int = 2) -> int:
+def multiply(value: int, *, factor: int = 2) -> int:
     return value * factor
 
 print(agent.tool_schema("multiply")["required"])
@@ -175,11 +175,14 @@ print(agent.tool_schema("multiply")["required"])
 print(agent.validate_tool_args("multiply", {"value": 4}))
 # {'value': 4, 'factor': 2}
 
-print(agent.validate_tool_args("multiply", {"value": 4, "factor": 0}))
-# {'value': 4, 'factor': 0}
+print(agent.execute_tool("multiply", {"value": 4}))
+# 8
+
+print(agent.execute_tool("multiply", {"value": 4, "factor": 0}))
+# 0
 
 try:
-    agent.validate_tool_args("multiply", {"value": True})
+    agent.execute_tool("multiply", {"value": True})
 except ValueError as error:
     print(error)
 # Invalid argument 'value'
@@ -189,6 +192,8 @@ PY
 Validation returns a new dictionary and leaves the caller's input unchanged. Only omitted arguments receive their defaults, so an explicit `factor=0` stays zero. Strict validation rejects both `True` and `"4"` for an `int` parameter.
 
 Tools can use positional-or-keyword and keyword-only parameters annotated with `int`, `float`, `str`, or `bool`. An unknown tool raises `KeyError`. Unsupported signatures, missing required arguments, and unexpected names raise `TypeError`. A value that fails validation raises `ValueError` naming the argument.
+
+`execute_tool()` rejects coroutine functions, generator functions, and async generator functions with `TypeError`. Invalid inputs fail before the tool runs. For a valid call, the agent invokes the function once and returns its Python result unchanged. If the function raises, the original exception propagates without a retry. The tool may already have performed a side effect before it raised.
 
 ### Build distributions
 
