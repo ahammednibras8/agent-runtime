@@ -11,7 +11,7 @@ from agent_runtime.messages import (
     ToolCall,
     ToolResult,
 )
-from agent_runtime.models import Model
+from agent_runtime.models import Model, ToolAwareModel
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,11 @@ class Agent:
         tool_calls = 0
 
         while True:
-            response = self._model.generate(inputs)
+            if self._tools and isinstance(self._model, ToolAwareModel):
+                tools = {name: self.tool_schema(name) for name in self._tools}
+                response = self._model.generate_with_tools(inputs, tools=tools)
+            else:
+                response = self._model.generate(inputs)
 
             if isinstance(response, ToolCall):
                 if tool_calls >= max_tool_calls:

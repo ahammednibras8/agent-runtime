@@ -16,7 +16,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript.
 
-You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). The OpenAI and Gemini adapters support text only. They reject histories containing tool calls or results before sending an HTTP request.
+You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). The [OpenAI Responses adapter](#run-with-openai) supports text and sequential function calls. The Gemini adapter supports text only and rejects tool history before sending a request.
 
 ## Why build this?
 
@@ -222,7 +222,7 @@ This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Bu
 
 ### Run with OpenAI
 
-Set `OPENAI_API_KEY` in your environment and set `OPENAI_MODEL` to a Responses API model identifier available to your project. With both set, this example makes a live request that may incur usage charges.
+Set `OPENAI_API_KEY` in your environment and set `OPENAI_MODEL` to a Responses API model identifier available to your project. This example makes up to two live requests that may incur usage charges. The registered function returns a fixed README excerpt and never opens a file or runs a shell command.
 
 ```bash
 uv run --locked python - <<'PY'
@@ -239,14 +239,33 @@ with httpx.Client(timeout=30.0) as client:
         api_key=os.environ["OPENAI_API_KEY"],
         client=client,
     )
-    result = Agent(model, system_prompt="Be concise.").run("What is an HTTP adapter?")
+    agent = Agent(model)
+
+    @agent.tool
+    def read_project_readme() -> str:
+        return "Run uv run --locked pytest"
+
+    result = agent.run("How do I run this project's tests?", max_tool_calls=1)
     print(result.output)
 PY
 ```
 
-The caller owns the HTTPX client, and the `with` block closes it. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) applies to network operations. The adapter accepts completed text replies, skips reasoning items, and raises `ValueError` for refusals, incomplete or failed responses, unsupported output such as tool calls, and malformed payloads. It propagates HTTPX errors and adds no retries.
+For text alone, omit the tool registration and call `agent.run("What is an HTTP adapter?")`. The caller owns the HTTPX client, and the `with` block closes it. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) applies to network operations. The adapter propagates HTTPX errors and adds no retries.
 
-The test suite uses `httpx.MockTransport` to inspect requests and supply responses locally. These tests run without credentials or network access. The live example is a separate smoke test for credentials, model access, and communication with the API.
+The model can answer directly or request a function. When it requests `read_project_readme`, the runner validates the arguments, calls the function locally and appends the call and result to the transcript. The next request includes both items with the same `call_id`. With `max_tool_calls=1`, a second tool request stops the run before another execution.
+
+- Each agent supplies its own tool names and schemas per request. Models that implement only `generate(messages)` keep their existing behavior. A model implementing `ToolAwareModel` receives those schemas through `generate_with_tools(messages, tools=...)` when tools are registered.
+- The adapter sets `parallel_tool_calls=false` and accepts one function call per turn, optionally preceded by encrypted reasoning items. With `store=false`, it replays those items in order before the call and its output. String results pass through unchanged. Other results must be JSON serializable with finite numbers.
+- Function definitions use `strict=false` so the model can omit optional arguments. The runner still validates inputs strictly and applies Python defaults only for omitted arguments.
+- A refusal, incomplete response, unadvertised function, duplicate JSON key, multiple calls or a mix of text and calls raises `ValueError` before execution. Text such as `read_project_readme()` stays text. A later HTTP failure can occur after a tool has run. Retrying the entire run can repeat that effect.
+
+#### Verify the exchange offline
+
+The [OpenAI adapter tests](tests/test_openai.py) use `httpx.MockTransport` to simulate the Responses API without credentials or network access. The README test executes a local function once and checks both HTTP requests, the matching IDs, reasoning order and final answer. It covers omitted arguments and an explicit zero. Live OpenAI tool calling has not been verified.
+
+```bash
+uv run --offline --locked pytest -q tests/test_openai.py -k readme_tool_loop
+```
 
 ### Run with Gemini
 
