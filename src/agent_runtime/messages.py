@@ -16,3 +16,10 @@ class Message:
 
     role: Role
     content: str
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    call_id: str
+    name: str
+    arguments: dict[str, object]
