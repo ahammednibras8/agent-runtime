@@ -20,6 +20,19 @@ class Message:
 
 @dataclass(frozen=True)
 class ToolCall:
+    """Request one registered tool by name with its supplied arguments."""
+
     call_id: str
     name: str
     arguments: dict[str, object]
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Pair a tool's Python return value with the call that produced it."""
+
+    call_id: str
+    result: object
+
+
+type ConversationItem = Message | ToolCall | ToolResult

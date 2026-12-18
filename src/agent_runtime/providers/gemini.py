@@ -3,7 +3,7 @@ from typing import cast
 
 import httpx
 
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role
 
 
 class GeminiModel:
@@ -24,7 +24,7 @@ class GeminiModel:
         self._api_key = api_key
         self._client = client
 
-    def generate(self, messages: Sequence[Message]) -> Message:
+    def generate(self, messages: Sequence[ConversationItem]) -> Message:
         steps: list[dict[str, object]] = []
         payload: dict[str, object] = {
             "model": self._model_name,
@@ -33,6 +33,9 @@ class GeminiModel:
         }
 
         for index, message in enumerate(messages):
+            if not isinstance(message, Message):
+                raise ValueError("Gemini provider supports text messages only")
+
             if message.role is Role.SYSTEM:
                 if index != 0:
                     raise ValueError("Gemini supports only one leading system message")

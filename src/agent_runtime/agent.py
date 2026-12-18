@@ -4,7 +4,13 @@ from dataclasses import dataclass
 
 from pydantic import TypeAdapter, ValidationError
 
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import (
+    ConversationItem,
+    Message,
+    Role,
+    ToolCall,
+    ToolResult,
+)
 from agent_runtime.models import Model
 
 
@@ -13,11 +19,11 @@ class RunResult:
     """Represent one completed run and its full transcript."""
 
     output: str
-    messages: tuple[Message, ...]
+    messages: tuple[ConversationItem, ...]
 
 
 class Agent:
-    """Execute one synchronous model call per run."""
+    """Run a synchronous model with bounded, sequential tool execution."""
 
     def __init__(self, model: Model, *, system_prompt: str | None = None) -> None:
         self._model = model
@@ -77,19 +83,35 @@ class Agent:
         self,
         prompt: str,
         *,
-        message_history: Sequence[Message] | None = None,
+        message_history: Sequence[ConversationItem] | None = None,
+        max_tool_calls: int = 10,
     ) -> RunResult:
-        """Run once with an optional caller-owned conversation history."""
+        """Run until the model answers, allowing up to max_tool_calls executions.
+
+        A further tool request raises RuntimeError before execution. Tool errors
+        propagate without retrying, even if the tool already had side effects.
+        """
+        if type(max_tool_calls) is not int or max_tool_calls < 0:
+            raise ValueError("max_tool_calls must be a non-negative integer")
+
         if message_history is None:
             history = ()
         else:
             history = tuple(message_history)
 
         for index, message in enumerate(history):
-            if message.role is Role.SYSTEM and index != 0:
+            if (
+                isinstance(message, Message)
+                and message.role is Role.SYSTEM
+                and index != 0
+            ):
                 raise ValueError("History supports only one leading system message")
 
-        if history and history[0].role is Role.SYSTEM:
+        if (
+            history
+            and isinstance(history[0], Message)
+            and history[0].role is Role.SYSTEM
+        ):
             if (
                 self._system_prompt is not None
                 and history[0].content != self._system_prompt
@@ -102,16 +124,36 @@ class Agent:
                 Message(role=Role.SYSTEM, content=self._system_prompt),
             ) + history
 
-        inputs = history + (Message(role=Role.USER, content=prompt),)
-        response = self._model.generate(inputs)
-
-        if response.role is not Role.ASSISTANT:
-            raise ValueError(f"Expected an assistant reply, got {response.role!r}")
-
-        return RunResult(
-            output=response.content,
-            messages=inputs + (response,),
+        inputs: tuple[ConversationItem, ...] = history + (
+            Message(role=Role.USER, content=prompt),
         )
+        tool_calls = 0
+
+        while True:
+            response = self._model.generate(inputs)
+
+            if isinstance(response, ToolCall):
+                if tool_calls >= max_tool_calls:
+                    raise RuntimeError("Maximum tool calls exceeded")
+
+                result = self.execute_tool(response.name, response.arguments)
+                tool_calls += 1
+
+                tool_result = ToolResult(
+                    call_id=response.call_id,
+                    result=result,
+                )
+
+                inputs = inputs + (response, tool_result)
+                continue
+
+            if response.role is not Role.ASSISTANT:
+                raise ValueError(f"Expected an assistant reply, got {response.role!r}")
+
+            return RunResult(
+                output=response.content,
+                messages=inputs + (response,),
+            )
 
     def validate_tool_args(
         self, name: str, arguments: dict[str, object]
