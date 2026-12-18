@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import Message, Role, ToolCall
 
 
 class MockModel:
@@ -20,6 +20,6 @@ class MockModel:
 class Model(Protocol):
     """Describe a synchronous conversation model."""
 
-    def generate(self, messages: Sequence[Message]) -> Message:
-        """Return an assistant message without mutating the caller's conversation."""
+    def generate(self, messages: Sequence[Message]) -> Message | ToolCall:
+        """Return an assistant message or a tool request."""
         ...
