@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import pytest
 
@@ -133,3 +133,37 @@ def test_tool_call_text_is_not_executed() -> None:
     assert result.output == text
     assert result.messages[-1] == Message(Role.ASSISTANT, text)
     assert len(model.requests) == 1
+
+
+def test_shared_model_keeps_agent_tools_separate() -> None:
+    seen: list[dict[str, dict[str, object]]] = []
+
+    class RecordingModel(MockModel):
+        def generate_with_tools(
+            self,
+            messages: Sequence[ConversationItem],
+            *,
+            tools: Mapping[str, dict[str, object]],
+        ) -> Message:
+            seen.append(dict(tools))
+            return self.generate(messages)
+
+    model = RecordingModel("OK")
+    docs = Agent(model)
+    releases = Agent(model)
+
+    @docs.tool
+    def read_project_readme() -> str:
+        pytest.fail("The model never requested the README")
+
+    @releases.tool
+    def read_changelog(version: str) -> str:
+        pytest.fail("The model never requested the changelog")
+
+    docs.run("How do I run this project's tests?")
+    releases.run("What changed in version 1.0?")
+
+    assert seen == [
+        {"read_project_readme": docs.tool_schema("read_project_readme")},
+        {"read_changelog": releases.tool_schema("read_changelog")},
+    ]

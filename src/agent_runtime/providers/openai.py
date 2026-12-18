@@ -1,13 +1,23 @@
-from collections.abc import Sequence
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import cast
 
 import httpx
 
-from agent_runtime.messages import ConversationItem, Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+
+
+@dataclass(frozen=True)
+class _OpenAIToolCall(ToolCall):
+    """Keep reasoning items with the call that needs them for replay."""
+
+    reasoning_items: tuple[dict[str, object], ...] = field(repr=False)
 
 
 class OpenAIModel:
-    """Send synchronous text requests to the OpenAI Responses API."""
+    """Send synchronous text and tool requests to the OpenAI Responses API."""
 
     def __init__(
         self,
@@ -21,19 +31,71 @@ class OpenAIModel:
         self._client = client
 
     def generate(self, messages: Sequence[ConversationItem]) -> Message:
-        inputs: list[dict[str, str]] = []
+        reply = self.generate_with_tools(messages, tools={})
+        assert isinstance(reply, Message)
+        return reply
 
-        for message in messages:
-            if not isinstance(message, Message):
-                raise ValueError("OpenAI provider supports text messages only")
+    def generate_with_tools(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
+        inputs: list[dict[str, object]] = []
+        history = iter(messages)
 
-            inputs.append({"role": message.role.value, "content": message.content})
+        for item in history:
+            if isinstance(item, Message):
+                inputs.append({"role": item.role.value, "content": item.content})
+                continue
 
-        payload = {
+            if not isinstance(item, ToolCall):
+                raise ValueError("Unexpected tool result without a call")
+
+            result = next(history, None)
+            if not isinstance(result, ToolResult) or result.call_id != item.call_id:
+                raise ValueError("Expected a matching tool result")
+
+            if isinstance(item, _OpenAIToolCall):
+                inputs.extend(item.reasoning_items)
+
+            inputs.append(
+                {
+                    "type": "function_call",
+                    "call_id": item.call_id,
+                    "name": item.name,
+                    "arguments": json.dumps(item.arguments, allow_nan=False),
+                }
+            )
+            value = result.result
+            output = (
+                value if isinstance(value, str) else json.dumps(value, allow_nan=False)
+            )
+            inputs.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": result.call_id,
+                    "output": output,
+                }
+            )
+
+        payload: dict[str, object] = {
             "model": self._model_name,
             "input": inputs,
             "store": False,
         }
+
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "name": name,
+                    "parameters": schema,
+                    "strict": False,
+                }
+                for name, schema in tools.items()
+            ]
+            payload["parallel_tool_calls"] = False
 
         response = self._client.post(
             "https://api.openai.com/v1/responses",
@@ -44,11 +106,14 @@ class OpenAIModel:
         response.raise_for_status()
 
         try:
-            body: object = response.json()
+            body = _decode_json(response.content)
         except ValueError as exc:
             raise ValueError("OpenAI response contains invalid JSON") from exc
 
-        return Message(role=Role.ASSISTANT, content=_extract_text(body))
+        reply = _parse_response(body)
+        if isinstance(reply, ToolCall) and reply.name not in tools:
+            raise ValueError(f"OpenAI requested an unadvertised tool: {reply.name!r}")
+        return reply
 
 
 def _require_object(value: object, field: str) -> dict[str, object]:
@@ -63,7 +128,51 @@ def _require_array(value: object, field: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _extract_text(payload: object) -> str:
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("JSON must contain only finite numbers")
+    return number
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate key in JSON object")
+    return obj
+
+
+def _decode_json(raw: str | bytes) -> object:
+    return json.loads(
+        raw,
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+        object_pairs_hook=_unique_object,
+    )
+
+
+def _parse_function_call(item: dict[str, object]) -> ToolCall:
+    if item.get("type") != "function_call":
+        raise ValueError("Expected an OpenAI function call")
+    if item.get("status", "completed") != "completed":
+        raise ValueError("Expected a completed OpenAI function call")
+
+    call_id = item.get("call_id")
+    name = item.get("name")
+    raw = item.get("arguments")
+
+    if not isinstance(call_id, str) or not call_id.strip():
+        raise ValueError("Expected a non-empty call_id")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Expected a non-empty function name")
+    if not isinstance(raw, str):
+        raise ValueError("Function arguments must be a JSON string")
+
+    arguments = _require_object(_decode_json(raw), "Function arguments")
+    return ToolCall(call_id=call_id, name=name, arguments=arguments)
+
+
+def _parse_response(payload: object) -> Message | ToolCall:
     body = _require_object(payload, "OpenAI response")
     status = body.get("status")
     if status in ("incomplete", "failed"):
@@ -71,12 +180,40 @@ def _extract_text(payload: object) -> str:
     if status != "completed":
         raise ValueError("Expected a completed OpenAI response")
 
+    output = _require_array(body.get("output"), "OpenAI output")
     chunks: list[str] = []
-    for raw_item in _require_array(body.get("output"), "OpenAI output"):
+    reasoning: list[dict[str, object]] = []
+
+    for raw_item in output:
         item = _require_object(raw_item, "OpenAI output item")
         item_type = item.get("type")
+
         if item_type == "reasoning":
+            reasoning.append(item)
             continue
+
+        if item_type == "function_call":
+            if len(output) != len(reasoning) + 1:
+                raise ValueError("Unsupported OpenAI output item")
+
+            call = _parse_function_call(item)
+            if not reasoning:
+                return call
+
+            for entry in reasoning:
+                encrypted = entry.get("encrypted_content")
+                if not isinstance(encrypted, str) or not encrypted.strip():
+                    raise ValueError("Missing encrypted reasoning content")
+                if entry.get("status", "completed") != "completed":
+                    raise ValueError("Expected a completed reasoning item")
+
+            return _OpenAIToolCall(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+                reasoning_items=tuple(reasoning),
+            )
+
         if item_type != "message":
             raise ValueError("Unsupported OpenAI output item")
         if item.get("role") != "assistant" or item.get("status") != "completed":
@@ -97,4 +234,4 @@ def _extract_text(payload: object) -> str:
 
     if not chunks:
         raise ValueError("OpenAI response has no output_text")
-    return "".join(chunks)
+    return Message(role=Role.ASSISTANT, content="".join(chunks))

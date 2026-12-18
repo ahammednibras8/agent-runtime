@@ -217,3 +217,197 @@ def test_rejects_invalid_json() -> None:
         model = OpenAIModel("test-model", api_key="dummy-key", client=client)
         with pytest.raises(ValueError, match="invalid JSON"):
             model.generate((Message(role=Role.USER, content="Hi"),))
+
+
+def test_rejects_multiple_calls_before_execution() -> None:
+    output = [
+        {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": "read_project_readme",
+            "arguments": "{}",
+        }
+        for call_id in ("call_42", "call_43")
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "completed", "output": output})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            pytest.fail("Neither call should execute")
+
+        with pytest.raises(ValueError, match="Unsupported OpenAI output item"):
+            agent.run("How do I run this project's tests?")
+
+
+@pytest.mark.parametrize("reasoning_count", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("arguments", "expected_kb"),
+    [("{}", 1.0), ('{"max_kb": 0.0}', 0.0)],
+)
+def test_openai_readme_tool_loop(
+    reasoning_count: int, arguments: str, expected_kb: float
+) -> None:
+    reasoning: list[dict[str, object]] = [
+        {
+            "type": "reasoning",
+            "summary": [],
+            "encrypted_content": f"opaque-{index}",
+        }
+        for index in range(reasoning_count)
+    ]
+    prompt = "How do I run this project's tests?"
+    excerpt = "Run uv run --locked pytest"
+    requests: list[httpx.Request] = []
+    calls: list[float] = []
+    call = {
+        "type": "function_call",
+        "call_id": "call_42",
+        "name": "read_project_readme",
+        "arguments": arguments,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            items = [*reasoning, {"id": "fc_7", **call}]
+        else:
+            output = json.loads(request.content)["input"][-1]["output"]
+            items = [_assistant_output({"type": "output_text", "text": output})]
+        return httpx.Response(200, json={"status": "completed", "output": items})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            calls.append(max_kb)
+            return excerpt
+
+        result = agent.run(prompt, max_tool_calls=1)
+
+    assert calls == [expected_kb]
+    assert result.output == excerpt
+    assert len(requests) == 2
+    first = json.loads(requests[0].content)
+    second = json.loads(requests[1].content)
+    assert first["tools"] == [
+        {
+            "type": "function",
+            "name": "read_project_readme",
+            "parameters": {
+                "type": "object",
+                "properties": {"max_kb": {"type": "number"}},
+                "required": [],
+                "additionalProperties": False,
+            },
+            "strict": False,
+        }
+    ]
+    assert second["tools"] == first["tools"]
+    assert first["parallel_tool_calls"] is False
+    assert first["store"] is False and second["store"] is False
+    assert first["input"] == [{"role": "user", "content": prompt}]
+    assert second["input"] == [
+        *first["input"],
+        *reasoning,
+        call,
+        {"type": "function_call_output", "call_id": "call_42", "output": excerpt},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [
+        ({"call_id": " "}, "non-empty call_id"),
+        ({"status": "incomplete"}, "completed OpenAI function call"),
+        ({"name": "delete_project"}, "unadvertised tool"),
+        ({"arguments": "[]"}, "must be an object"),
+        ({"arguments": '{"max_kb": 1, "max_kb": 2}'}, "Duplicate key"),
+        ({"arguments": '{"max_kb": NaN}'}, "finite numbers"),
+        ({"arguments": '{"max_kb": 1e400}'}, "finite numbers"),
+    ],
+)
+def test_invalid_tool_call_stops_before_execution(
+    changes: dict[str, object], error: str
+) -> None:
+    call = {
+        "type": "function_call",
+        "call_id": "call_42",
+        "name": "read_project_readme",
+        "arguments": "{}",
+        **changes,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "completed", "output": [call]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            pytest.fail("An invalid request reached the tool")
+
+        with pytest.raises(ValueError, match=error):
+            agent.run("How do I run this project's tests?")
+
+
+def test_duplicate_tool_name_stops_before_execution() -> None:
+    body = (
+        b'{"status":"completed","output":[{"type":"function_call",'
+        b'"call_id":"call_42","name":"unknown_tool",'
+        b'"name":"read_project_readme","arguments":"{}"}]}'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            pytest.fail("A duplicate name reached the tool")
+
+        with pytest.raises(ValueError, match="invalid JSON") as raised:
+            agent.run("How do I run this project's tests?")
+
+    assert str(raised.value.__cause__) == "Duplicate key in JSON object"
+
+
+def test_shared_model_keeps_text_and_tools_separate() -> None:
+    requests: list[httpx.Request] = []
+    text = "read_project_readme()"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        item = _assistant_output({"type": "output_text", "text": text})
+        return httpx.Response(200, json={"status": "completed", "output": [item]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = OpenAIModel("test-model", api_key="dummy-key", client=client)
+        docs = Agent(model)
+
+        @docs.tool
+        def read_project_readme() -> str:
+            pytest.fail("Plain text must never execute a tool")
+
+        assert docs.run("Show the function call").output == text
+        assert Agent(model).run("Hello").output == text
+
+    assert len(requests) == 2
+    assert json.loads(requests[0].content)["tools"][0]["name"] == "read_project_readme"
+    assert json.loads(requests[1].content) == {
+        "model": "test-model",
+        "input": [{"role": "user", "content": "Hello"}],
+        "store": False,
+    }

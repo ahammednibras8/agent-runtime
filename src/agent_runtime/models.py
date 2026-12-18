@@ -1,5 +1,5 @@
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Mapping, Sequence
+from typing import Protocol, runtime_checkable
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 
@@ -23,3 +23,15 @@ class Model(Protocol):
     def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
         """Return an assistant message or a tool request."""
         ...
+
+
+@runtime_checkable
+class ToolAwareModel(Model, Protocol):
+    """Accept tool names and input schemas for one model request."""
+
+    def generate_with_tools(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall: ...
