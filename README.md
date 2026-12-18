@@ -1,6 +1,6 @@
 # Agent Runtime
 
-A planned, typed Python SDK for reliable AI agent execution.
+A typed Python SDK for reliable AI agent execution.
 
 Agent Runtime is developer infrastructure: a reusable library that sits between an application and its models and tools. Its goal is to handle the execution loop, conversation state, tool dispatch, output validation, failures, and resource limits so application developers can focus on their agents' behavior.
 
@@ -14,9 +14,9 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. Each run calls the model once and returns a frozen `RunResult` with the assistant's text and the full transcript. `OpenAIModel` and `GeminiModel` connect the same runner to the OpenAI Responses API and Google Gemini Interactions API for synchronous text generation.
+`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript.
 
-You can [register Python functions, inspect their input schemas, validate arguments, and execute tools locally](#register-validate-and-execute-tools). Automatic tool execution in `Agent.run()`, resource limits, usage accounting, and recovery are planned.
+You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). The OpenAI and Gemini adapters support text only. They reject histories containing tool calls or results before sending an HTTP request.
 
 ## Why build this?
 
@@ -27,33 +27,48 @@ This project has two goals:
 - Build a useful SDK with explicit, testable execution behavior.
 - Develop the ability to implement and explain its core mechanisms independently, from Python modules to state machines and failure recovery.
 
-We will implement the core execution loop ourselves, without depending on an existing agent framework.
+The SDK implements the execution loop without depending on an existing agent framework.
 
-## Planned automatic tool execution
+## Run a tool loop offline
 
-The following illustrates a possible future API. It is not runnable today, and the interface will evolve as we build the library.
+After [local setup](#getting-started), run this example without an API key. The model is scripted, but the runner calls the registered Python function and uses its actual return value.
 
-```python
+```bash
+uv run --locked python - <<'PY'
+from collections.abc import Sequence
+
 from agent_runtime import Agent
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 
-agent = Agent(
-    model="openai",
-    max_steps=10,
-    timeout=60,
-)
+
+class DoublingModel:
+    def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+        last = messages[-1]
+        if isinstance(last, ToolResult) and last.call_id == "double-1":
+            return Message(Role.ASSISTANT, f"The answer is {last.result}.")
+        return ToolCall("double-1", "multiply", {"value": 4})
+
+
+agent = Agent(DoublingModel())
 
 
 @agent.tool
-def get_account_balance(account_id: str) -> float:
-    """Return a sample account balance for demonstration purposes."""
-    return 15000.0
+def multiply(value: int, *, factor: int = 2) -> int:
+    return value * factor
 
 
-result = agent.run("What is the balance of account 123?")
-
-print(result.output)
-print(result.usage)
+result = agent.run("Double four", max_tool_calls=1)
+print(result.output)  # The answer is 8.
+print([type(item).__name__ for item in result.messages])
+# ['Message', 'ToolCall', 'ToolResult', 'Message']
+PY
 ```
+
+The first model call requests `multiply`. The runner validates the arguments, applies the default factor of 2, and executes the tool once. It appends the request and a `ToolResult` with the same `call_id` to the transcript. The second model call receives that transcript and returns the answer.
+
+- Each model turn returns one `ToolCall` or an assistant `Message`. Text such as `multiply(value=4)` stays text and never triggers execution.
+- `max_tool_calls` defaults to 10 per run. Set it to 0 to disallow execution. After the last allowed call, the model can still answer, but another tool request raises `RuntimeError` before the tool runs.
+- Unknown tools, invalid arguments, and tool exceptions stop the run without a retry. A tool that raises may already have changed external state.
 
 ## Roadmap
 
@@ -128,7 +143,7 @@ Your application chooses which conversation to continue. This offline example as
 ```bash
 uv run --locked python - <<'PY'
 from agent_runtime import Agent
-from agent_runtime.messages import Role
+from agent_runtime.messages import Message, Role
 from agent_runtime.models import MockModel
 
 model = MockModel("OK")
@@ -139,7 +154,7 @@ costs = agent.run("What will it cost?", message_history=first.messages)
 dates = agent.run("When should I go?", message_history=first.messages)
 
 for request in model.requests:
-    print([m.content for m in request if m.role is Role.USER])
+    print([item.content for item in request if isinstance(item, Message) and item.role is Role.USER])
 # ['Plan a trip to Kochi.']
 # ['Plan a trip to Kochi.', 'What will it cost?']
 # ['Plan a trip to Kochi.', 'When should I go?']
@@ -150,7 +165,7 @@ Both follow-ups start from `first.messages`. To include the cost discussion in t
 
 `MockModel` always replies with `"OK"`. The example prints just the user messages from each recorded request so you can see which questions reached the model. Sending history does not guarantee that a model will recall facts correctly.
 
-The agent keeps no conversation state between calls. Omitting `message_history` or passing an empty sequence starts fresh. Pass a trusted application-owned sequence of `Message` objects, such as a list or tuple. The runner snapshots it before calling the model and leaves it unchanged even if the call fails. Applications must validate untrusted client data before constructing messages.
+The agent keeps no conversation state between runs. Omitting `message_history` or passing an empty sequence starts fresh. Each `ConversationItem` in the history can be a `Message`, `ToolCall`, or `ToolResult`. Past calls are context, not instructions to execute again. The runner takes a shallow tuple snapshot of the sequence, so nested arguments and results are still shared. Validate untrusted client data before constructing a history.
 
 History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
 

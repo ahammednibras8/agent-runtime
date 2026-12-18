@@ -4,16 +4,16 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from agent_runtime import Agent, RunResult
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role
 from agent_runtime.models import MockModel
 
 
 class StubModel:
     def __init__(self, outcome: Message | Exception) -> None:
         self.outcome = outcome
-        self.requests: list[Sequence[Message]] = []
+        self.requests: list[Sequence[ConversationItem]] = []
 
-    def generate(self, messages: Sequence[Message]) -> Message:
+    def generate(self, messages: Sequence[ConversationItem]) -> Message:
         self.requests.append(messages)
         if isinstance(self.outcome, Exception):
             raise self.outcome
@@ -75,7 +75,7 @@ def test_run_uses_the_same_snapshot_for_request_and_result() -> None:
     follow_up = Message(role=Role.USER, content="Continue")
 
     class ClearingModel:
-        def generate(self, messages: Sequence[Message]) -> Message:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message:
             # Simulate the caller editing its own list while the model runs.
             history.clear()
             assert messages == (previous, reply, follow_up)

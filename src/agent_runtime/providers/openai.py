@@ -3,7 +3,7 @@ from typing import cast
 
 import httpx
 
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role
 
 
 class OpenAIModel:
@@ -20,13 +20,18 @@ class OpenAIModel:
         self._api_key = api_key
         self._client = client
 
-    def generate(self, messages: Sequence[Message]) -> Message:
+    def generate(self, messages: Sequence[ConversationItem]) -> Message:
+        inputs: list[dict[str, str]] = []
+
+        for message in messages:
+            if not isinstance(message, Message):
+                raise ValueError("OpenAI provider supports text messages only")
+
+            inputs.append({"role": message.role.value, "content": message.content})
+
         payload = {
             "model": self._model_name,
-            "input": [
-                {"role": message.role.value, "content": message.content}
-                for message in messages
-            ],
+            "input": inputs,
             "store": False,
         }
 
