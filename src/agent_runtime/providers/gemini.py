@@ -3,7 +3,7 @@ from typing import cast
 
 import httpx
 
-from agent_runtime.messages import ConversationItem, Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 
 
 class GeminiModel:
@@ -82,6 +82,22 @@ def _require_array(value: object, field: str) -> list[object]:
     if not isinstance(value, list):
         raise ValueError(f"{field} must be an array")
     return cast(list[object], value)
+
+
+def _parse_function_call(step: dict[str, object]) -> ToolCall:
+    if step.get("type") != "function_call":
+        raise ValueError("Expected a Gemini function call")
+
+    call_id = step.get("id")
+    name = step.get("name")
+
+    if not isinstance(call_id, str) or not call_id.strip():
+        raise ValueError("Expected a non-empty function call id")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Expected a non-empty function name")
+
+    arguments = _require_object(step.get("arguments"), "Function arguments")
+    return ToolCall(call_id=call_id, name=name, arguments=arguments)
 
 
 def _extract_text(payload: object) -> str:
