@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import cast
 
 import httpx
@@ -25,6 +25,16 @@ class GeminiModel:
         self._client = client
 
     def generate(self, messages: Sequence[ConversationItem]) -> Message:
+        reply = self.generate_with_tools(messages, tools={})
+        assert isinstance(reply, Message)
+        return reply
+
+    def generate_with_tools(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
         steps: list[dict[str, object]] = []
         payload: dict[str, object] = {
             "model": self._model_name,
@@ -56,6 +66,12 @@ class GeminiModel:
                 }
             )
 
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "name": name, "parameters": schema}
+                for name, schema in tools.items()
+            ]
+
         response = self._client.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
             headers={"x-goog-api-key": self._api_key},
@@ -70,8 +86,8 @@ class GeminiModel:
             raise ValueError("Gemini response contains invalid JSON") from exc
 
         reply = _parse_response(body)
-        if isinstance(reply, ToolCall):
-            raise ValueError("Gemini requested an unadvertised tool")
+        if isinstance(reply, ToolCall) and reply.name not in tools:
+            raise ValueError(f"Gemini requested an unadvertised tool: {reply.name!r}")
         return reply
 
 
