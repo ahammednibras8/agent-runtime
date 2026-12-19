@@ -1,10 +1,16 @@
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import cast
 
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+
+
+@dataclass(frozen=True)
+class _GeminiToolCall(ToolCall):
+    thought_steps: tuple[dict[str, object], ...] = field(repr=False)
 
 
 class GeminiModel:
@@ -56,6 +62,8 @@ class GeminiModel:
                 ):
                     raise ValueError("Expected a matching tool result")
 
+                if isinstance(message, _GeminiToolCall):
+                    steps.extend(message.thought_steps)
                 steps.append(
                     {
                         "type": "function_call",
@@ -161,10 +169,31 @@ def _parse_response(payload: object) -> Message | ToolCall:
 
     if body.get("status") == "requires_action":
         steps = _require_array(body.get("steps"), "Gemini steps")
-        if len(steps) == 1:
-            step = _require_object(steps[0], "Gemini step")
-            if step.get("type") == "function_call":
-                return _parse_function_call(step)
+        thoughts: list[dict[str, object]] = []
+
+        for index, raw_step in enumerate(steps):
+            step = _require_object(raw_step, "Gemini step")
+            if step.get("type") == "thought":
+                if "signature" in step:
+                    signature = step["signature"]
+                    if not isinstance(signature, str) or not signature.strip():
+                        raise ValueError("Invalid Gemini thought signature")
+                thoughts.append(step)
+                continue
+
+            if step.get("type") != "function_call" or index != len(steps) - 1:
+                break
+
+            call = _parse_function_call(step)
+            if not thoughts:
+                return call
+
+            return _GeminiToolCall(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+                thought_steps=tuple(thoughts),
+            )
 
     raise ValueError("Expected a completed Gemini interaction or one function call")
 
