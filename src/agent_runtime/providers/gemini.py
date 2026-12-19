@@ -69,7 +69,10 @@ class GeminiModel:
         except ValueError as exc:
             raise ValueError("Gemini response contains invalid JSON") from exc
 
-        return Message(role=Role.ASSISTANT, content=_extract_text(body))
+        reply = _parse_response(body)
+        if isinstance(reply, ToolCall):
+            raise ValueError("Gemini requested an unadvertised tool")
+        return reply
 
 
 def _require_object(value: object, field: str) -> dict[str, object]:
@@ -100,12 +103,23 @@ def _parse_function_call(step: dict[str, object]) -> ToolCall:
     return ToolCall(call_id=call_id, name=name, arguments=arguments)
 
 
-def _extract_text(payload: object) -> str:
+def _parse_response(payload: object) -> Message | ToolCall:
     body = _require_object(payload, "Gemini response")
 
-    if body.get("status") != "completed":
-        raise ValueError("Expected a completed Gemini interaction")
+    if body.get("status") == "completed":
+        return Message(role=Role.ASSISTANT, content=_extract_text(body))
 
+    if body.get("status") == "requires_action":
+        steps = _require_array(body.get("steps"), "Gemini steps")
+        if len(steps) == 1:
+            step = _require_object(steps[0], "Gemini step")
+            if step.get("type") == "function_call":
+                return _parse_function_call(step)
+
+    raise ValueError("Expected a completed Gemini interaction or one function call")
+
+
+def _extract_text(body: dict[str, object]) -> str:
     chunks: list[str] = []
 
     for raw_step in _require_array(body.get("steps"), "Gemini steps"):
