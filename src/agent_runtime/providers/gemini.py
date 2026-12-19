@@ -1,9 +1,10 @@
+import json
 from collections.abc import Mapping, Sequence
 from typing import cast
 
 import httpx
 
-from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 
 
 class GeminiModel:
@@ -42,9 +43,42 @@ class GeminiModel:
             "store": False,
         }
 
-        for index, message in enumerate(messages):
-            if not isinstance(message, Message):
-                raise ValueError("Gemini provider supports text messages only")
+        history = iter(messages)
+        for index, message in enumerate(history):
+            if isinstance(message, ToolResult):
+                raise ValueError("Unexpected tool result without a call")
+
+            if isinstance(message, ToolCall):
+                result = next(history, None)
+                if (
+                    not isinstance(result, ToolResult)
+                    or result.call_id != message.call_id
+                ):
+                    raise ValueError("Expected a matching tool result")
+
+                steps.append(
+                    {
+                        "type": "function_call",
+                        "id": message.call_id,
+                        "name": message.name,
+                        "arguments": message.arguments,
+                    }
+                )
+                value = result.result
+                output = (
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, allow_nan=False)
+                )
+                steps.append(
+                    {
+                        "type": "function_result",
+                        "name": message.name,
+                        "call_id": message.call_id,
+                        "result": output,
+                    }
+                )
+                continue
 
             if message.role is Role.SYSTEM:
                 if index != 0:
