@@ -1,17 +1,25 @@
 import argparse
 import os
+import sys
 import tomllib
+from itertools import pairwise
 from pathlib import Path
 
 import httpx
+from pydantic import BaseModel
 
 from agent_runtime import Agent
-from agent_runtime.messages import ToolCall, ToolResult
+from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
 from agent_runtime.models import MockModel, Model
 from agent_runtime.providers.gemini import GeminiModel
 from agent_runtime.providers.openai import OpenAIModel
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ProjectReport(BaseModel, extra="forbid"):
+    requires_python: str
+    test_command: str
 
 
 def read_python_requirement() -> str:
@@ -44,6 +52,52 @@ def build_agent(model: Model) -> Agent:
     return agent
 
 
+def tool_text(messages: tuple[ConversationItem, ...], name: str) -> str:
+    for call, result in pairwise(messages):
+        if (
+            isinstance(call, ToolCall)
+            and call.name == name
+            and isinstance(result, ToolResult)
+            and result.call_id == call.call_id
+            and isinstance(result.result, str)
+        ):
+            return result.result
+    raise ValueError(f"Missing text result from {name}")
+
+
+def run_report(agent: Agent) -> ProjectReport:
+    first = agent.run(
+        "Use read_python_requirement and return the exact requires-python "
+        "specifier, including all operators and version bounds.",
+        max_tool_calls=1,
+    )
+    requirement = tool_text(first.messages, "read_python_requirement")
+
+    second = agent.run(
+        "Use read_development_checks to find the documented pytest command. "
+        "Return only one JSON object with two string fields: requires_python "
+        "from the previous tool result and test_command from this one. "
+        "Copy both values exactly. Do not use Markdown.",
+        message_history=first.messages,
+        max_tool_calls=1,
+    )
+    report = second.parse_output(ProjectReport)
+    new_messages = second.messages[len(first.messages) :]
+    checks = tool_text(new_messages, "read_development_checks")
+
+    if report.requires_python != requirement:
+        raise ValueError("requires_python differs from the project requirement")
+
+    command = report.test_command
+    runners = ("pytest", "python -m pytest", "uv run pytest", "uv run --locked pytest")
+    if command not in checks.splitlines() or not any(
+        command == runner or command.startswith(runner + " ") for runner in runners
+    ):
+        raise ValueError("test_command must be a documented pytest command")
+
+    return report
+
+
 def ask(agent: Agent) -> None:
     prompt = (
         "What is the minimum supported Python version? Use the project configuration."
@@ -74,44 +128,62 @@ def ask(agent: Agent) -> None:
 PROVIDERS = {"openai": OpenAIModel, "gemini": GeminiModel}
 
 
-def run_live(provider: str, model_name: str, api_key: str) -> None:
+def run_live(
+    provider: str, model_name: str, api_key: str, *, report: bool = False
+) -> None:
     attempts = 0
 
     def count_request(_request: httpx.Request) -> None:
         nonlocal attempts
         attempts += 1
 
-    print("Model:", model_name)
+    diagnostics = sys.stderr if report else sys.stdout
+    print("Model:", model_name, file=diagnostics)
     model_class = PROVIDERS[provider]
     with httpx.Client(timeout=30.0, event_hooks={"request": [count_request]}) as client:
         model = model_class(model_name=model_name, api_key=api_key, client=client)
+        agent = build_agent(model)
         try:
-            ask(build_agent(model))
+            if report:
+                print(run_report(agent).model_dump_json())
+            else:
+                ask(agent)
         finally:
-            print("HTTP attempts:", attempts)
+            print("HTTP attempts:", attempts, file=diagnostics)
 
 
-if __name__ == "__main__":
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--report", action="store_true", help="Print a JSON report")
     group = parser.add_mutually_exclusive_group()
     for name in PROVIDERS:
         group.add_argument(
             f"--{name}", dest="provider", action="store_const", const=name
         )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    if args.provider:
-        prefix = args.provider.upper()
-        model_name = os.getenv(f"{prefix}_MODEL")
-        api_key = os.getenv(f"{prefix}_API_KEY")
-        if not model_name or not api_key:
-            parser.error(
-                f"--{args.provider} requires {prefix}_MODEL and {prefix}_API_KEY"
-            )
-
-        run_live(args.provider, model_name, api_key)
-    else:
+    if not args.provider:
+        if args.report:
+            parser.error("--report requires --openai or --gemini")
         mock = MockModel("OK")
         agent = build_agent(mock)
         print(agent.execute_tool("read_python_requirement", {}))
         print("Model requests:", len(mock.requests))
+        return
+
+    prefix = args.provider.upper()
+    model_name = os.getenv(f"{prefix}_MODEL")
+    api_key = os.getenv(f"{prefix}_API_KEY")
+    if not model_name or not api_key:
+        parser.error(f"--{args.provider} requires {prefix}_MODEL and {prefix}_API_KEY")
+
+    try:
+        run_live(args.provider, model_name, api_key, report=args.report)
+    except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+        if not args.report:
+            raise
+        parser.exit(1, f"Report failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
