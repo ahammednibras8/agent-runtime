@@ -531,3 +531,42 @@ def test_invalid_tool_call_stops_before_execution(
             agent.run("How do I run this project's tests?")
 
     assert len(requests) == 1
+
+
+def test_shared_gemini_model_keeps_agent_tools_separate() -> None:
+    requests: list[httpx.Request] = []
+    text = "read_project_readme()"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 2:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": [_readme_call()]}
+            )
+
+        answer = _model_output({"type": "text", "text": text})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        docs = Agent(model)
+        releases = Agent(model)
+
+        @docs.tool
+        def read_project_readme() -> str:
+            pytest.fail("Plain text must not execute a tool")
+
+        @releases.tool
+        def read_changelog() -> str:
+            pytest.fail("Gemini never requested the changelog")
+
+        assert docs.run("Show the README function call").output == text
+        with pytest.raises(ValueError, match="unadvertised tool"):
+            releases.run("How do I run this project's tests?")
+        assert Agent(model).run("Hello").output == text
+
+    assert len(requests) == 3
+    first, second, third = [json.loads(request.content) for request in requests]
+    assert [tool["name"] for tool in first["tools"]] == ["read_project_readme"]
+    assert [tool["name"] for tool in second["tools"]] == ["read_changelog"]
+    assert "tools" not in third
