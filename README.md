@@ -33,7 +33,7 @@ The SDK implements the execution loop without depending on an existing agent fra
 
 ## Run a tool loop offline
 
-After [local setup](#getting-started), run this example without an API key. The model is scripted, but the runner calls the registered Python function and uses its actual return value.
+After [setting up a development checkout](#set-up-a-development-checkout), run this example without an API key. The model is scripted, but the runner calls the registered Python function and uses its actual return value.
 
 ```bash
 uv run --locked python - <<'PY'
@@ -106,7 +106,7 @@ Dependencies will be introduced when a milestone needs them.
 
 | Purpose | Technology |
 | --- | --- |
-| Language | Python 3.15 for development; intended minimum Python 3.13 |
+| Language | Python 3.13 or newer, with Python 3.15 for development |
 | Package management and build | uv, Hatchling |
 | Validation and networking | Pydantic, HTTPX |
 | Asynchronous execution | asyncio |
@@ -123,13 +123,49 @@ The initial scope is a Python library. FastAPI, React, Docker, and Kubernetes ar
 
 ## Getting started
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then clone the repository and create the development environment:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/). The commands below use a macOS or Linux shell.
+
+### Install the release wheel
+
+Once v0.2.0 is available on [GitHub Releases](https://github.com/ahammednibras8/agent-runtime/releases), download `agent_runtime-0.2.0-py3-none-any.whl` into an empty directory. From that directory, install the SDK in a fresh environment and check what Python loads.
+
+```bash
+uv venv --python 3.13 .venv
+uv pip install --python .venv/bin/python ./agent_runtime-0.2.0-py3-none-any.whl
+.venv/bin/python -I - <<'PY'
+from importlib.metadata import version
+import agent_runtime
+
+print(version("agent-runtime"))
+print(agent_runtime.__file__)
+PY
+```
+
+Expect `0.2.0` and a path ending in `site-packages/agent_runtime/__init__.py`. Installation may download Python and dependencies.
+
+To try the [developer assistant](examples/developer_assistant/README.md), download the matching source distribution, `agent_runtime-0.2.0.tar.gz`, into the same directory. It contains the example and the project files the tools read. Keep using the wheel's Python environment.
+
+```bash
+tar -xzf agent_runtime-0.2.0.tar.gz
+.venv/bin/python -I agent_runtime-0.2.0/examples/developer_assistant/main.py
+```
+
+The assistant reads the Python requirement locally without an API key.
+
+```text
+>=3.13
+Model requests: 0
+```
+
+### Set up a development checkout
+
+For the `uv run` examples and tests, clone the repository in a separate directory and install the development dependencies.
 
 ```bash
 git clone https://github.com/ahammednibras8/agent-runtime.git
 cd agent-runtime
 uv sync --locked
-uv run python -c "import agent_runtime; print(agent_runtime.__file__)"
+uv run --locked python -c "import agent_runtime; print(agent_runtime.__file__)"
 ```
 
 The project pins Python 3.15 in `.python-version`. uv creates a local `.venv` and installs the package in editable mode, so imports use the source files in `src/agent_runtime`. It can download the selected interpreter if needed.

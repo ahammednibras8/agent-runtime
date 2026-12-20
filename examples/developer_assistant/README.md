@@ -9,7 +9,9 @@ Ask which Python versions this repository supports, then ask how to run its test
 
 ## Check locally
 
-Run these commands from the repository root. The initial sync may download dependencies. The checks need no API credentials.
+For a GitHub release, follow [Install the release wheel](../../README.md#install-the-release-wheel) to run the offline check with the matching source distribution.
+
+For a development checkout, run these commands from the repository root. The initial sync may download dependencies. The checks need no API credentials.
 
 ```bash
 uv sync --locked
@@ -89,15 +91,23 @@ These observations describe individual runs. Model choices and answers can vary.
 
 ## Check the installed wheel
 
-From the repository root, use a fresh environment to check where the SDK loads from. The example and its source files stay in the checkout.
+To test a local build before publication, run these commands from the repository root. The example reads files from the checkout. The temporary environment supplies the SDK. Python's `-I` flag ignores `PYTHONPATH` and keeps the script directory off the import path.
 
 ```bash
 work=$(mktemp -d)
 uv build --wheel --out-dir "$work"
 uv venv --python 3.15 "$work/venv"
 uv pip install --python "$work/venv/bin/python" "$work"/agent_runtime-*.whl
-"$work/venv/bin/python" -I -c 'import agent_runtime; print(agent_runtime.__file__)'
+"$work/venv/bin/python" -I - <<'PY'
+from importlib.metadata import version
+import agent_runtime
+
+print(version("agent-runtime"))
+print(agent_runtime.__file__)
+PY
 "$work/venv/bin/python" -I examples/developer_assistant/main.py
 ```
 
-The import path should point into the temporary environment's `site-packages/agent_runtime`. The offline output should match the checkout's Python requirement with zero model requests. We verified this with the `0.1.0.dev0` wheel on Python 3.15.2.
+Expect `0.2.0` and a path inside the temporary environment's `site-packages/agent_runtime`. The offline output should match the checkout's Python requirement with zero model requests.
+
+To run a live report against this same wheel, follow the [provider setup](#run-a-conversation) and replace `uv run --locked python` in the [report command](#get-a-json-project-report) with `"$work/venv/bin/python" -I` in the same shell. Each report can make up to four billable requests.
