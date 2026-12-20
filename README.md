@@ -18,7 +18,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). Both the [OpenAI Responses adapter](#run-with-openai) and the [Gemini Interactions adapter](#run-with-gemini) support text and sequential function calls.
 
-The [developer assistant](examples/developer_assistant/README.md) reads this project's Python requirement and test instructions. Try the offline check, then use either provider to inspect which tools ran during a conversation.
+The [developer assistant](examples/developer_assistant/README.md) reads this project's Python requirement and test instructions. Try the offline check, then use OpenAI or Gemini for an interactive conversation or a [JSON project report](examples/developer_assistant/README.md#get-a-json-project-report). Report mode checks both fields against the tool results before printing them.
 
 ## Why build this?
 

@@ -1,14 +1,17 @@
+import json
+from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 import pytest
 
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel
 from examples.developer_assistant import main
 
 
-def test_registered_tools_read_project_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.fixture
+def project_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "PROJECT_ROOT", tmp_path)
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nrequires-python = ">=3.12,<3.14"\n', encoding="utf-8"
@@ -18,9 +21,141 @@ def test_registered_tools_read_project_files(
         encoding="utf-8",
     )
 
+
+@pytest.mark.usefixtures("project_files")
+def test_registered_tools_read_project_files() -> None:
     model = MockModel("OK")
     agent = main.build_agent(model)
 
     assert agent.execute_tool("read_python_requirement", {}) == ">=3.12,<3.14"
     assert agent.execute_tool("read_development_checks", {}) == "pytest -q"
     assert model.requests == []
+
+
+class ScriptedModel:
+    def __init__(self, reply: str) -> None:
+        self.requests: list[tuple[ConversationItem, ...]] = []
+        self.replies = iter(
+            [
+                ToolCall("py", "read_python_requirement", {}),
+                Message(Role.ASSISTANT, ">=3.12,<3.14"),
+                ToolCall("tests", "read_development_checks", {}),
+                Message(Role.ASSISTANT, reply),
+            ]
+        )
+
+    def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+        self.requests.append(tuple(messages))
+        return next(self.replies)
+
+
+@pytest.mark.usefixtures("project_files")
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ('{"requires_python":">=3.12,<3.14","test_command":"pytest -q"}', None),
+        (
+            '{"requires_python":">=3.15","test_command":"pytest -q"}',
+            "requires_python differs",
+        ),
+    ],
+    ids=["valid", "wrong-version"],
+)
+def test_run_report(reply: str, error: str | None) -> None:
+    model = ScriptedModel(reply)
+    agent = main.build_agent(model)
+
+    with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as execute:
+        if error is None:
+            report = main.run_report(agent)
+            assert report.requires_python == ">=3.12,<3.14"
+            assert report.test_command == "pytest -q"
+        else:
+            with pytest.raises(ValueError, match=error):
+                main.run_report(agent)
+
+    assert len(model.requests) == 4
+    assert execute.call_args_list == [
+        call("read_python_requirement", {}),
+        call("read_development_checks", {}),
+    ]
+
+
+@pytest.mark.usefixtures("project_files")
+def test_offline_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    main.main([])
+
+    captured = capsys.readouterr()
+    assert captured.out == ">=3.12,<3.14\nModel requests: 0\n"
+    assert captured.err == ""
+
+
+def test_report_requires_provider(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--report"])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert captured.out == ""
+    assert "--report requires --openai or --gemini" in captured.err
+
+
+@pytest.mark.usefixtures("project_files")
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize(
+    ("reply", "success"),
+    [
+        ('{"requires_python":">=3.12,<3.14","test_command":"pytest -q"}', True),
+        ("{", False),
+        ('{"requires_python":">=3.12,<3.14"}', False),
+        ('{"requires_python":">=3.15","test_command":"pytest -q"}', False),
+    ],
+    ids=["valid", "malformed", "missing-field", "wrong-version"],
+)
+def test_report_cli(
+    provider: str,
+    reply: str,
+    success: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model = ScriptedModel(reply)
+    monkeypatch.setitem(main.PROVIDERS, provider, Mock(return_value=model))
+    monkeypatch.setenv(f"{provider.upper()}_MODEL", "test-model")
+    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "dummy")
+    args = [f"--{provider}", "--report"]
+
+    if success:
+        main.main(args)
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {
+            "requires_python": ">=3.12,<3.14",
+            "test_command": "pytest -q",
+        }
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main.main(args)
+        captured = capsys.readouterr()
+        assert exc.value.code == 1
+        assert captured.out == ""
+        assert "Report failed:" in captured.err
+
+    assert "Model: test-model" in captured.err
+    assert "HTTP attempts: 0" in captured.err
+    assert len(model.requests) == 4
+
+
+@pytest.mark.usefixtures("project_files")
+@pytest.mark.parametrize("command", ["uv run --locked pyright", "pytest"])
+def test_report_rejects_wrong_command(tmp_path: Path, command: str) -> None:
+    (tmp_path / "README.md").write_text(
+        "## Development checks\n\nuv run --locked pyright\npytest -q\n",
+        encoding="utf-8",
+    )
+    reply = json.dumps({"requires_python": ">=3.12,<3.14", "test_command": command})
+    model = ScriptedModel(reply)
+
+    with pytest.raises(ValueError, match="documented pytest command"):
+        main.run_report(main.build_agent(model))
+
+    assert len(model.requests) == 4

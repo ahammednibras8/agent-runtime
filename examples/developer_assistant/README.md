@@ -17,7 +17,7 @@ uv run --offline --locked python examples/developer_assistant/main.py
 uv run --offline --locked pytest -q tests/test_developer_assistant.py
 ```
 
-With no provider flag, the application calls the Python tool directly through `Agent.execute_tool()`. It prints the current requirement and `Model requests: 0`. The [test](../../tests/test_developer_assistant.py) supplies temporary project files with different contents and checks both registered tools.
+With no arguments, the application calls the Python tool directly through `Agent.execute_tool()`. It prints the current requirement and `Model requests: 0`. The [tests](../../tests/test_developer_assistant.py) use temporary project files and a scripted model to exercise the report without credentials. A complete report takes four scripted model requests and zero HTTP attempts.
 
 ## Run a conversation
 
@@ -48,6 +48,31 @@ For each answer, match the `Call` and `Result` IDs and compare the result with t
 
 Each question allows one tool execution and up to two HTTP attempts. A second tool request on the same question raises `RuntimeError` before execution. On failure, the attempt count still prints. The failed turn has no completed transcript to display, so a missing call line alone cannot establish whether a file was read.
 
+## Get a JSON project report
+
+Choose one command after setting the corresponding API key as described [above](#run-a-conversation). Each command makes up to four live requests and may incur charges. The provider receives the Python requirement and the README's Development checks section when the tools return them.
+
+```bash
+OPENAI_MODEL=gpt-5.4-nano uv run --locked python examples/developer_assistant/main.py --openai --report
+```
+
+```bash
+GEMINI_MODEL=gemini-3.5-flash-lite uv run --locked python examples/developer_assistant/main.py --gemini --report
+```
+
+For this checkout, a successful run writes one JSON object to stdout and exits with status 0.
+
+```json
+{"requires_python":">=3.13","test_command":"uv run --locked pytest"}
+```
+
+The model name and HTTP attempt count go to stderr. A program consuming the report should check the exit status before parsing stdout. Invalid JSON, a schema error, missing tool evidence or a conflicting answer leaves stdout empty and exits with status 1. The CLI explains the failure on stderr without retrying. Using `--report` without a provider exits with status 2 before any model request.
+
+The first turn asks for the full Python version specifier. The second turn receives the first turn's transcript, asks for the pytest command and requests both fields as JSON. Each turn allows one tool call. Formatting the report takes no additional model request.
+
+1. **Check the shape.** The application calls `second.parse_output(ProjectReport)` locally after the reply arrives. Both fields must be strings and extra fields are rejected. The provider receives a prompt asking for JSON. It does not enforce the `ProjectReport` schema.
+2. **Check the evidence.** A string like `">=3.15"` passes the shape check but contradicts this checkout's `">=3.13"`. The application matches each tool call to its result by ID in the corresponding turn. It requires the exact Python specifier and a complete line from Development checks starting with a supported pytest invocation (`pytest`, `python -m pytest`, `uv run pytest` or `uv run --locked pytest`). It never executes the returned command.
+
 ## Verification
 
 | Run | Observed behavior |
@@ -57,6 +82,8 @@ Each question allows one tool execution and up to two HTTP attempts. A second to
 | Gemini, `gemini-3.5-flash-lite`, with the system prompt | Four HTTP 200 responses. Gemini answered Python 3.13 or newer, then recommended `uv sync --locked` and `uv run --locked pytest`. Both answers matched the files. Each file opened once, and request three included the first exchange. |
 
 In each successful conversation, the model requested `read_python_requirement` on the first question and `read_development_checks` on the second. Each call had empty arguments and a matching result ID. We checked the HTTP inputs against the files and counted file opens separately from the displayed transcript. This distinguished replaying the previous result from running the tool again.
+
+We also ran one live report per provider with the report logic from the checkout and the CLI changes loaded in memory. OpenAI (`gpt-5.4-nano-2026-03-17`) and Gemini (`gemini-3.5-flash-lite`) each returned four HTTP 200 responses. Each run opened each file once and produced the single JSON object shown above. Request three included the first exchange and request four included the documented pytest command. We checked the saved CLI separately with simulated HTTP responses for both adapters.
 
 These observations describe individual runs. Model choices and answers can vary. Routine tests make no live provider requests.
 
