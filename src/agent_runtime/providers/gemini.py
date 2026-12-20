@@ -14,6 +14,16 @@ class _GeminiToolCall(ToolCall):
     thought_steps: tuple[dict[str, object], ...] = field(repr=False)
 
 
+@dataclass(frozen=True)
+class _GeminiMessage(Message):
+    steps: tuple[dict[str, object], ...] = field(repr=False, compare=False)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Message):
+            return NotImplemented
+        return self.role == other.role and self.content == other.content
+
+
 class GeminiModel:
     """Send synchronous text requests to the Gemini Interactions v1 API.
 
@@ -87,6 +97,10 @@ class GeminiModel:
                         "result": output,
                     }
                 )
+                continue
+
+            if isinstance(message, _GeminiMessage):
+                steps.extend(message.steps)
                 continue
 
             if message.role is Role.SYSTEM:
@@ -166,7 +180,7 @@ def _parse_response(payload: object) -> Message | ToolCall:
     body = _require_object(payload, "Gemini response")
 
     if body.get("status") == "completed":
-        return Message(role=Role.ASSISTANT, content=_extract_text(body))
+        return _parse_completed(body)
 
     if body.get("status") == "requires_action":
         steps = _require_array(body.get("steps"), "Gemini steps")
@@ -199,11 +213,13 @@ def _parse_response(payload: object) -> Message | ToolCall:
     raise ValueError("Expected a completed Gemini interaction or one function call")
 
 
-def _extract_text(body: dict[str, object]) -> str:
+def _parse_completed(body: dict[str, object]) -> Message:
+    steps: list[dict[str, object]] = []
     chunks: list[str] = []
 
     for raw_step in _require_array(body.get("steps"), "Gemini steps"):
         step = _require_object(raw_step, "Gemini step")
+        steps.append(step)
         step_type = step.get("type")
 
         if step_type == "thought":
@@ -228,4 +244,7 @@ def _extract_text(body: dict[str, object]) -> str:
     if not chunks:
         raise ValueError("Gemini response has no answer text")
 
-    return "".join(chunks)
+    content = "".join(chunks)
+    if any(step.get("type") == "thought" for step in steps):
+        return _GeminiMessage(Role.ASSISTANT, content, tuple(steps))
+    return Message(Role.ASSISTANT, content)
