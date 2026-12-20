@@ -479,3 +479,55 @@ def test_gemini_readme_tool_loop(
             "result": excerpt,
         },
     ]
+
+
+def _readme_call(**changes: object) -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "read_project_readme",
+        "arguments": {},
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    ("steps", "error"),
+    [
+        ([_readme_call(id=" ")], "non-empty function call id"),
+        ([_readme_call(name="")], "non-empty function name"),
+        ([_readme_call(name="unknown_tool")], "unadvertised tool"),
+        ([_readme_call(arguments="{}")], "arguments must be an object"),
+        ([_readme_call(arguments={"max_kb": "1"})], "Invalid argument 'max_kb'"),
+        ([_readme_call(), _readme_call(id="call_43")], "one function call"),
+        (
+            [_readme_call(), _model_output({"type": "text", "text": "Done"})],
+            "one function call",
+        ),
+        (
+            [{"type": "thought", "signature": " "}, _readme_call()],
+            "Invalid Gemini thought signature",
+        ),
+    ],
+)
+def test_invalid_tool_call_stops_before_execution(
+    steps: list[dict[str, object]], error: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "requires_action", "steps": steps})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            pytest.fail("An invalid response reached the README tool")
+
+        with pytest.raises(ValueError, match=error):
+            agent.run("How do I run this project's tests?")
+
+    assert len(requests) == 1
