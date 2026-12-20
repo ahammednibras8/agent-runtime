@@ -25,7 +25,7 @@ class _GeminiMessage(Message):
 
 
 class GeminiModel:
-    """Send synchronous text requests to the Gemini Interactions v1 API.
+    """Send synchronous text and tool requests to the Gemini Interactions v1 API.
 
     Accept one optional system message at the beginning.
     The caller owns the supplied HTTPX client.
