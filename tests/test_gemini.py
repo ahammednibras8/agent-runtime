@@ -570,3 +570,53 @@ def test_shared_gemini_model_keeps_agent_tools_separate() -> None:
     assert [tool["name"] for tool in first["tools"]] == ["read_project_readme"]
     assert [tool["name"] for tool in second["tools"]] == ["read_changelog"]
     assert "tools" not in third
+
+
+def test_gemini_replays_signed_history_without_rerunning_tool() -> None:
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+    follow_up = "Is that in the README?"
+    tool_steps = [{"type": "thought", "signature": "tool-sig"}, _readme_call()]
+    answer_steps = [
+        _model_output({"type": "text", "text": "Run "}),
+        {"type": "thought", "signature": "answer-sig"},
+        _model_output({"type": "text", "text": "uv run --locked pytest"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": tool_steps}
+            )
+        if len(requests) == 2:
+            return httpx.Response(
+                200, json={"status": "completed", "steps": answer_steps}
+            )
+        reply = _model_output({"type": "text", "text": "Yes."})
+        return httpx.Response(200, json={"status": "completed", "steps": [reply]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            calls.append("read")
+            return "Run uv run --locked pytest"
+
+        first = agent.run("How do I run this project's tests?")
+        second = agent.run(follow_up, message_history=first.messages)
+
+    assert first.output == "Run uv run --locked pytest"
+    assert second.output == "Yes."
+    assert calls == ["read"]
+    assert len(requests) == 3
+    previous = json.loads(requests[1].content)["input"]
+    replay = json.loads(requests[2].content)["input"]
+    assert previous[1:3] == tool_steps
+    assert replay == [
+        *previous,
+        *answer_steps,
+        {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
+    ]
