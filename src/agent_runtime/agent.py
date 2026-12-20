@@ -2,7 +2,7 @@ import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from agent_runtime.messages import (
     ConversationItem,
@@ -12,6 +12,7 @@ from agent_runtime.messages import (
     ToolResult,
 )
 from agent_runtime.models import Model, ToolAwareModel
+from agent_runtime.providers._json import decode_json
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,11 @@ class RunResult:
 
     output: str
     messages: tuple[ConversationItem, ...]
+
+    def parse_output[T: BaseModel](self, output_type: type[T]) -> T:
+        """Validate the final reply against a Pydantic model."""
+        data = decode_json(self.output)
+        return output_type.model_validate(data, strict=True)
 
 
 class Agent:

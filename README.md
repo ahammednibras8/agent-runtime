@@ -14,7 +14,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `agent_runtime.models` provides the synchronous `Model` protocol and `MockModel`, which returns a configured assistant reply and records each request as a tuple of messages. The mock runs locally without credentials or network access.
 
-`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript.
+`Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript. Use `result.parse_output()` to [validate a JSON reply with Pydantic](#validate-a-json-reply-with-pydantic).
 
 You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). Both the [OpenAI Responses adapter](#run-with-openai) and the [Gemini Interactions adapter](#run-with-gemini) support text and sequential function calls.
 
@@ -170,6 +170,43 @@ Both follow-ups start from `first.messages`. To include the cost discussion in t
 The agent keeps no conversation state between runs. Omitting `message_history` or passing an empty sequence starts fresh. Each `ConversationItem` in the history can be a `Message`, `ToolCall`, or `ToolResult`. Past calls are context, not instructions to execute again. The runner takes a shallow tuple snapshot of the sequence, so nested arguments and results are still shared. Validate untrusted client data before constructing a history.
 
 History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
+
+### Validate a JSON reply with Pydantic
+
+Pass a Pydantic model class to `result.parse_output()` to get an instance of that class. In this offline example, a support desk reads the team and review flag from a completed reply.
+
+```bash
+uv run --locked python - <<'PY'
+from typing import Literal
+
+from pydantic import BaseModel
+
+from agent_runtime import Agent
+from agent_runtime.models import MockModel
+
+
+class TicketRoute(BaseModel):
+    team: Literal["billing", "technical"]
+    needs_review: bool
+
+
+model = MockModel('{"team":"billing","needs_review":false}')
+result = Agent(model).run("I was charged twice.")
+route = result.parse_output(TicketRoute)
+
+print(route.team, route.needs_review)  # billing False
+assert route.team == "billing"
+assert route.needs_review is False
+assert len(model.requests) == 1
+PY
+```
+
+With a live model, ask for JSON in your prompt. Parsing runs locally after the model answers. It sends no schema to the provider and cannot tell whether the model chose the right team.
+
+- The decoder requires the entire reply to be JSON. Malformed JSON, Markdown code fences, duplicate keys and non-finite numbers raise `ValueError`.
+- Pydantic validates the decoded value in strict mode. JSON `false` becomes Python `False`. The string `"false"`, a missing field or an unsupported team raises `pydantic.ValidationError`. Your model controls how to handle extra fields.
+
+If you handle these failures separately, catch `ValidationError` first because it inherits from `ValueError`. On success or failure, parsing preserves `result.output` and `result.messages` without repairing the reply, calling the model or executing tools. Retrying the whole run could repeat a tool's side effects.
 
 ### Register, validate, and execute tools
 
