@@ -6,6 +6,7 @@ from typing import cast
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._json import decode_json
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,7 @@ class GeminiModel:
         response.raise_for_status()
 
         try:
-            body: object = response.json()
+            body = decode_json(response.content)
         except ValueError as exc:
             raise ValueError("Gemini response contains invalid JSON") from exc
 

@@ -382,3 +382,27 @@ def test_invalid_system_placement_fails_before_request(
         assert not client.is_closed
 
     assert tuple(messages) == original
+
+
+def test_duplicate_tool_name_stops_before_execution() -> None:
+    body = (
+        b'{"status":"requires_action","steps":[{"type":"function_call",'
+        b'"id":"call_42","name":"unknown_tool",'
+        b'"name":"read_project_readme","arguments":{}}]}'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            pytest.fail("A duplicate name reached the tool")
+
+        with pytest.raises(ValueError, match="invalid JSON") as raised:
+            agent.run("How do I run this project's tests?")
+
+    assert str(raised.value.__cause__) == "Duplicate key in JSON object"
