@@ -18,6 +18,8 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). Both the [OpenAI Responses adapter](#run-with-openai) and the [Gemini Interactions adapter](#run-with-gemini) support text and sequential function calls.
 
+The [developer assistant](examples/developer_assistant/README.md) reads this project's Python requirement and test instructions. Try the offline check, then use either provider to inspect which tools ran during a conversation.
+
 ## Why build this?
 
 Calling a language model is only one part of running an agent. Developers also need to represent messages, execute tools, validate inputs and outputs, track usage, and decide what happens when execution fails.
@@ -261,7 +263,7 @@ The model can answer directly or request a function. When it requests `read_proj
 
 #### Verify the exchange offline
 
-The [OpenAI adapter tests](tests/test_openai.py) use `httpx.MockTransport` to simulate the Responses API without credentials or network access. The README test executes a local function once and checks both HTTP requests, the matching IDs, reasoning order and final answer. It covers omitted arguments and an explicit zero. Live OpenAI tool calling has not been verified.
+The [OpenAI adapter tests](tests/test_openai.py) use `httpx.MockTransport` to simulate the Responses API without credentials or network access. The README test executes a local function once and checks both HTTP requests, the matching IDs, reasoning order and final answer. It covers omitted arguments and an explicit zero. The [developer assistant verification notes](examples/developer_assistant/README.md#verification) record a live OpenAI conversation and a run that hit the tool limit.
 
 ```bash
 uv run --offline --locked pytest -q tests/test_openai.py -k readme_tool_loop
@@ -313,7 +315,7 @@ The caller owns the client and closes it through the `with` block. The [HTTPX ti
 
 #### Verify Gemini offline
 
-The [Gemini adapter tests](tests/test_gemini.py) use `httpx.MockTransport` without credentials or network access. The README tool test checks two simulated requests and one local tool execution. A follow-up test checks that a third request preserves the signatures from both the call and the answer without running the tool again. Live Gemini API behavior has not been verified.
+The [Gemini adapter tests](tests/test_gemini.py) use `httpx.MockTransport` without credentials or network access. The README tool test checks two simulated requests and one local tool execution. A follow-up test checks that a third request preserves the signatures from both the call and the answer without running the tool again. The [developer assistant verification notes](examples/developer_assistant/README.md#verification) record a live two-question Gemini session.
 
 ```bash
 uv run --offline --locked pytest -W error -q tests/test_gemini.py

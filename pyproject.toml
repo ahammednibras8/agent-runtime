@@ -4,10 +4,7 @@ version = "0.1.0.dev0"
 description = "A typed Python SDK for reliable AI agent execution."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = [
-    "httpx>=0.29.0",
-    "pydantic>=2,<3",
-]
+dependencies = ["httpx>=0.29.0", "pydantic>=2,<3"]
 license = "MIT"
 license-files = ["LICENSE"]
 
@@ -33,6 +30,7 @@ pythonVersion = "3.13"
 typeCheckingMode = "strict"
 
 [tool.pytest]
+pythonpath = ["."]
 minversion = "9.0"
 testpaths = ["tests"]
 addopts = ["--import-mode=importlib", "--strict-config", "--strict-markers"]
