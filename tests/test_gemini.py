@@ -406,3 +406,76 @@ def test_duplicate_tool_name_stops_before_execution() -> None:
             agent.run("How do I run this project's tests?")
 
     assert str(raised.value.__cause__) == "Duplicate key in JSON object"
+
+
+@pytest.mark.parametrize("thought_count", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("arguments", "expected_kb"), [({}, 1.0), ({"max_kb": 0.0}, 0.0)]
+)
+def test_gemini_readme_tool_loop(
+    thought_count: int, arguments: dict[str, object], expected_kb: float
+) -> None:
+    prompt = "How do I run this project's tests?"
+    excerpt = "Run uv run --locked pytest"
+    requests: list[httpx.Request] = []
+    calls: list[float] = []
+    thoughts = [
+        {"type": "thought", "signature": f"opaque-{i}"} for i in range(thought_count)
+    ]
+    call = {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "read_project_readme",
+        "arguments": arguments,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": [*thoughts, call]}
+            )
+
+        output = json.loads(request.content)["input"][-1]["result"]
+        answer = _model_output({"type": "text", "text": output})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            calls.append(max_kb)
+            return excerpt
+
+        result = agent.run(prompt, max_tool_calls=1)
+
+    assert calls == [expected_kb]
+    assert result.output == excerpt
+    assert len(requests) == 2
+    first = json.loads(requests[0].content)
+    second = json.loads(requests[1].content)
+    assert first["store"] is False and second["store"] is False
+    assert second["tools"] == first["tools"]
+    assert first["tools"] == [
+        {
+            "type": "function",
+            "name": "read_project_readme",
+            "parameters": agent.tool_schema("read_project_readme"),
+        }
+    ]
+    assert first["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": prompt}]}
+    ]
+    assert second["input"] == [
+        *first["input"],
+        *thoughts,
+        call,
+        {
+            "type": "function_result",
+            "name": "read_project_readme",
+            "call_id": "call_42",
+            "result": excerpt,
+        },
+    ]
