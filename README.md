@@ -8,7 +8,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 ## Status
 
-**Early development.** The Python package can be installed locally and built into a wheel and source distribution. There is no published release, and the project name and public API are provisional.
+**Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
@@ -74,9 +74,9 @@ The first model call requests `multiply`. The runner validates the arguments, ap
 
 ## Roadmap
 
-The v0.1 foundation includes the Python package, message types, model protocol, mock provider, and one-turn runner.
+The v0.1 foundation and v0.2 tool-capable agent milestones are implemented. Later milestones describe planned capabilities.
 
-| Milestone | Focus | Planned capabilities |
+| Milestone | Focus | Capabilities |
 | --- | --- | --- |
 | **v0.1** | SDK foundation | Python package setup, public interface, message types, model protocol, mock provider, one-turn execution |
 | **v0.2** | Tool-capable agents | OpenAI and Gemini adapters, conversation history, tool registration, schema generation, argument validation, automatic tool execution, structured outputs |
@@ -84,8 +84,6 @@ The v0.1 foundation includes the Python package, message types, model protocol, 
 | **v0.4** | Durable execution | SQLite persistence, checkpoints, crash recovery, human approval, pause and resume |
 | **v0.5** | Infrastructure integrations | MCP client support, PostgreSQL persistence, OpenTelemetry tracing, evaluation framework |
 | **v1.0** | Public release | CLI, documentation website, reproducible benchmarks, PyPI publication, technical articles |
-
-The first useful SDK target is v0.2. Later milestones extend its execution guarantees and integrations.
 
 ## Reliability demonstration
 
