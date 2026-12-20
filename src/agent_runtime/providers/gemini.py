@@ -1,13 +1,31 @@
-from collections.abc import Sequence
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import cast
 
 import httpx
 
-from agent_runtime.messages import ConversationItem, Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._json import decode_json
+
+
+@dataclass(frozen=True)
+class _GeminiToolCall(ToolCall):
+    thought_steps: tuple[dict[str, object], ...] = field(repr=False)
+
+
+@dataclass(frozen=True)
+class _GeminiMessage(Message):
+    steps: tuple[dict[str, object], ...] = field(repr=False, compare=False)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Message):
+            return NotImplemented
+        return self.role == other.role and self.content == other.content
 
 
 class GeminiModel:
-    """Send synchronous text requests to the Gemini Interactions v1 API.
+    """Send synchronous text and tool requests to the Gemini Interactions v1 API.
 
     Accept one optional system message at the beginning.
     The caller owns the supplied HTTPX client.
@@ -25,6 +43,16 @@ class GeminiModel:
         self._client = client
 
     def generate(self, messages: Sequence[ConversationItem]) -> Message:
+        reply = self.generate_with_tools(messages, tools={})
+        assert isinstance(reply, Message)
+        return reply
+
+    def generate_with_tools(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
         steps: list[dict[str, object]] = []
         payload: dict[str, object] = {
             "model": self._model_name,
@@ -32,9 +60,48 @@ class GeminiModel:
             "store": False,
         }
 
-        for index, message in enumerate(messages):
-            if not isinstance(message, Message):
-                raise ValueError("Gemini provider supports text messages only")
+        history = iter(messages)
+        for index, message in enumerate(history):
+            if isinstance(message, ToolResult):
+                raise ValueError("Unexpected tool result without a call")
+
+            if isinstance(message, ToolCall):
+                result = next(history, None)
+                if (
+                    not isinstance(result, ToolResult)
+                    or result.call_id != message.call_id
+                ):
+                    raise ValueError("Expected a matching tool result")
+
+                if isinstance(message, _GeminiToolCall):
+                    steps.extend(message.thought_steps)
+                steps.append(
+                    {
+                        "type": "function_call",
+                        "id": message.call_id,
+                        "name": message.name,
+                        "arguments": message.arguments,
+                    }
+                )
+                value = result.result
+                output = (
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, allow_nan=False)
+                )
+                steps.append(
+                    {
+                        "type": "function_result",
+                        "name": message.name,
+                        "call_id": message.call_id,
+                        "result": output,
+                    }
+                )
+                continue
+
+            if isinstance(message, _GeminiMessage):
+                steps.extend(message.steps)
+                continue
 
             if message.role is Role.SYSTEM:
                 if index != 0:
@@ -56,6 +123,12 @@ class GeminiModel:
                 }
             )
 
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "name": name, "parameters": schema}
+                for name, schema in tools.items()
+            ]
+
         response = self._client.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
             headers={"x-goog-api-key": self._api_key},
@@ -65,11 +138,14 @@ class GeminiModel:
         response.raise_for_status()
 
         try:
-            body: object = response.json()
+            body = decode_json(response.content)
         except ValueError as exc:
             raise ValueError("Gemini response contains invalid JSON") from exc
 
-        return Message(role=Role.ASSISTANT, content=_extract_text(body))
+        reply = _parse_response(body)
+        if isinstance(reply, ToolCall) and reply.name not in tools:
+            raise ValueError(f"Gemini requested an unadvertised tool: {reply.name!r}")
+        return reply
 
 
 def _require_object(value: object, field: str) -> dict[str, object]:
@@ -84,16 +160,66 @@ def _require_array(value: object, field: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _extract_text(payload: object) -> str:
+def _parse_function_call(step: dict[str, object]) -> ToolCall:
+    if step.get("type") != "function_call":
+        raise ValueError("Expected a Gemini function call")
+
+    call_id = step.get("id")
+    name = step.get("name")
+
+    if not isinstance(call_id, str) or not call_id.strip():
+        raise ValueError("Expected a non-empty function call id")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Expected a non-empty function name")
+
+    arguments = _require_object(step.get("arguments"), "Function arguments")
+    return ToolCall(call_id=call_id, name=name, arguments=arguments)
+
+
+def _parse_response(payload: object) -> Message | ToolCall:
     body = _require_object(payload, "Gemini response")
 
-    if body.get("status") != "completed":
-        raise ValueError("Expected a completed Gemini interaction")
+    if body.get("status") == "completed":
+        return _parse_completed(body)
 
+    if body.get("status") == "requires_action":
+        steps = _require_array(body.get("steps"), "Gemini steps")
+        thoughts: list[dict[str, object]] = []
+
+        for index, raw_step in enumerate(steps):
+            step = _require_object(raw_step, "Gemini step")
+            if step.get("type") == "thought":
+                if "signature" in step:
+                    signature = step["signature"]
+                    if not isinstance(signature, str) or not signature.strip():
+                        raise ValueError("Invalid Gemini thought signature")
+                thoughts.append(step)
+                continue
+
+            if step.get("type") != "function_call" or index != len(steps) - 1:
+                break
+
+            call = _parse_function_call(step)
+            if not thoughts:
+                return call
+
+            return _GeminiToolCall(
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+                thought_steps=tuple(thoughts),
+            )
+
+    raise ValueError("Expected a completed Gemini interaction or one function call")
+
+
+def _parse_completed(body: dict[str, object]) -> Message:
+    steps: list[dict[str, object]] = []
     chunks: list[str] = []
 
     for raw_step in _require_array(body.get("steps"), "Gemini steps"):
         step = _require_object(raw_step, "Gemini step")
+        steps.append(step)
         step_type = step.get("type")
 
         if step_type == "thought":
@@ -118,4 +244,7 @@ def _extract_text(payload: object) -> str:
     if not chunks:
         raise ValueError("Gemini response has no answer text")
 
-    return "".join(chunks)
+    content = "".join(chunks)
+    if any(step.get("type") == "thought" for step in steps):
+        return _GeminiMessage(Role.ASSISTANT, content, tuple(steps))
+    return Message(Role.ASSISTANT, content)

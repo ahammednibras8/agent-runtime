@@ -16,7 +16,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript.
 
-You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). The [OpenAI Responses adapter](#run-with-openai) supports text and sequential function calls. The Gemini adapter supports text only and rejects tool history before sending a request.
+You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). Both the [OpenAI Responses adapter](#run-with-openai) and the [Gemini Interactions adapter](#run-with-gemini) support text and sequential function calls.
 
 ## Why build this?
 
@@ -269,7 +269,7 @@ uv run --offline --locked pytest -q tests/test_openai.py -k readme_tool_loop
 
 ### Run with Gemini
 
-Set `GEMINI_API_KEY` in your environment and set `GEMINI_MODEL` to a model identifier supported by Interactions v1 and available to your project. With both set, this example makes a live request that may incur usage charges.
+Set `GEMINI_API_KEY` in your environment and set `GEMINI_MODEL` to a model available to your project that supports function calling through Interactions v1. This example makes up to two live requests that may incur usage charges. The registered function returns a fixed README excerpt without opening a file or running a shell command.
 
 ```bash
 uv run --locked python - <<'PY'
@@ -286,20 +286,38 @@ with httpx.Client(timeout=30.0) as client:
         api_key=os.environ["GEMINI_API_KEY"],
         client=client,
     )
-    result = Agent(model, system_prompt="Be concise.").run("What is an HTTP adapter?")
+    agent = Agent(model, system_prompt="Be concise.")
+
+    @agent.tool
+    def read_project_readme() -> str:
+        return "Run uv run --locked pytest"
+
+    result = agent.run("How do I run this project's tests?", max_tool_calls=1)
     print(result.output)
 PY
 ```
 
-The adapter uses `POST https://generativelanguage.googleapis.com/v1/interactions` with `x-goog-api-key` authentication. It follows the [stable v1 REST reference](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1), whose examples omit `Api-Revision`; the adapter adds no dated revision header. Each request sets `store=false` and sends the supplied messages without a server-side conversation ID.
+Gemini can answer directly or request `read_project_readme`. The runner validates the arguments, executes the function locally and sends the result back. With `max_tool_calls=1`, a second tool request raises `RuntimeError` before another execution. For text alone, omit the tool registration and call `agent.run("What is an HTTP adapter?")`.
 
-One optional leading system message becomes `system_instruction`. Later or additional system messages raise `ValueError` before a request is sent. User and assistant messages become ordered `user_input` and `model_output` steps. Message text, including empty strings and whitespace, is preserved, and the caller's messages remain unchanged.
+The adapter sends `POST https://generativelanguage.googleapis.com/v1/interactions` with `x-goog-api-key` authentication and no dated `Api-Revision` header. It follows the [Gemini Interactions v1 REST reference](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1).
 
-Only completed interactions containing answer text are accepted. The adapter joins `text` parts from `model_output` steps in order and skips `thought` steps. Invalid JSON, malformed answer data, missing answer text, other statuses, and unsupported steps or content such as tool calls and media raise `ValueError`. A present empty text string is valid.
+- Each agent advertises its own tool names and schemas per request, even when agents share a model.
+- One optional leading system message becomes `system_instruction`. Later or additional system messages raise `ValueError` before any request. User and assistant messages retain their order, whitespace and empty strings.
+- For `completed` responses, the adapter joins the text from `model_output` steps in order. Thought steps stay out of the displayed answer. Text such as `read_project_readme()` never triggers execution.
+- For `requires_action` responses, the adapter accepts one advertised `function_call`, optionally preceded by thought steps. The call's `id` becomes the `call_id` of the matching `function_result`. String results pass through unchanged. Other results must be JSON serializable with finite numbers.
+- Malformed function calls, duplicate JSON keys, unadvertised tools, multiple calls in one turn and mixed text and calls raise `ValueError` before execution. Unsupported statuses, media and missing answer text also raise `ValueError`.
 
-The caller owns the client and closes it through the `with` block. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) limits individual network operations; it is not a total deadline for the agent run. The adapter disables redirects, propagates HTTPX failures, and adds no retries. A caller-configured transport can have its own retry policy.
+Each request uses `store=false`. To continue the conversation, pass `message_history=result.messages` to the next `agent.run()`. The adapter replays prior calls, results and [thought signatures](https://aistudio.google.com/docs/thinking#stateless-mode) in order without executing past calls again. Rebuilding history from `result.output` alone loses those signatures.
 
-Verification is offline: `httpx.MockTransport` tests exercise request translation, response validation, `Agent` integration, and failure behavior without credentials or network access. Live Gemini API behavior has not been verified; the example above is an optional separate smoke test.
+The caller owns the client and closes it through the `with` block. The [HTTPX timeout](https://www.python-httpx.org/advanced/timeouts/) limits individual network operations. The adapter disables redirects, propagates HTTPX failures and adds no retries. A caller-configured transport can have its own retry policy. If a request fails after a tool has executed, retrying the entire run can repeat that side effect.
+
+#### Verify Gemini offline
+
+The [Gemini adapter tests](tests/test_gemini.py) use `httpx.MockTransport` without credentials or network access. The README tool test checks two simulated requests and one local tool execution. A follow-up test checks that a third request preserves the signatures from both the call and the answer without running the tool again. Live Gemini API behavior has not been verified.
+
+```bash
+uv run --offline --locked pytest -W error -q tests/test_gemini.py
+```
 
 ## Development checks
 

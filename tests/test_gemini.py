@@ -382,3 +382,241 @@ def test_invalid_system_placement_fails_before_request(
         assert not client.is_closed
 
     assert tuple(messages) == original
+
+
+def test_duplicate_tool_name_stops_before_execution() -> None:
+    body = (
+        b'{"status":"requires_action","steps":[{"type":"function_call",'
+        b'"id":"call_42","name":"unknown_tool",'
+        b'"name":"read_project_readme","arguments":{}}]}'
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            pytest.fail("A duplicate name reached the tool")
+
+        with pytest.raises(ValueError, match="invalid JSON") as raised:
+            agent.run("How do I run this project's tests?")
+
+    assert str(raised.value.__cause__) == "Duplicate key in JSON object"
+
+
+@pytest.mark.parametrize("thought_count", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("arguments", "expected_kb"), [({}, 1.0), ({"max_kb": 0.0}, 0.0)]
+)
+def test_gemini_readme_tool_loop(
+    thought_count: int, arguments: dict[str, object], expected_kb: float
+) -> None:
+    prompt = "How do I run this project's tests?"
+    excerpt = "Run uv run --locked pytest"
+    requests: list[httpx.Request] = []
+    calls: list[float] = []
+    thoughts = [
+        {"type": "thought", "signature": f"opaque-{i}"} for i in range(thought_count)
+    ]
+    call = {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "read_project_readme",
+        "arguments": arguments,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": [*thoughts, call]}
+            )
+
+        output = json.loads(request.content)["input"][-1]["result"]
+        answer = _model_output({"type": "text", "text": output})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            calls.append(max_kb)
+            return excerpt
+
+        result = agent.run(prompt, max_tool_calls=1)
+
+    assert calls == [expected_kb]
+    assert result.output == excerpt
+    assert len(requests) == 2
+    first = json.loads(requests[0].content)
+    second = json.loads(requests[1].content)
+    assert first["store"] is False and second["store"] is False
+    assert second["tools"] == first["tools"]
+    assert first["tools"] == [
+        {
+            "type": "function",
+            "name": "read_project_readme",
+            "parameters": agent.tool_schema("read_project_readme"),
+        }
+    ]
+    assert first["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": prompt}]}
+    ]
+    assert second["input"] == [
+        *first["input"],
+        *thoughts,
+        call,
+        {
+            "type": "function_result",
+            "name": "read_project_readme",
+            "call_id": "call_42",
+            "result": excerpt,
+        },
+    ]
+
+
+def _readme_call(**changes: object) -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "read_project_readme",
+        "arguments": {},
+        **changes,
+    }
+
+
+@pytest.mark.parametrize(
+    ("steps", "error"),
+    [
+        ([_readme_call(id=" ")], "non-empty function call id"),
+        ([_readme_call(name="")], "non-empty function name"),
+        ([_readme_call(name="unknown_tool")], "unadvertised tool"),
+        ([_readme_call(arguments="{}")], "arguments must be an object"),
+        ([_readme_call(arguments={"max_kb": "1"})], "Invalid argument 'max_kb'"),
+        ([_readme_call(), _readme_call(id="call_43")], "one function call"),
+        (
+            [_readme_call(), _model_output({"type": "text", "text": "Done"})],
+            "one function call",
+        ),
+        (
+            [{"type": "thought", "signature": " "}, _readme_call()],
+            "Invalid Gemini thought signature",
+        ),
+    ],
+)
+def test_invalid_tool_call_stops_before_execution(
+    steps: list[dict[str, object]], error: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"status": "requires_action", "steps": steps})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme(max_kb: float = 1.0) -> str:
+            pytest.fail("An invalid response reached the README tool")
+
+        with pytest.raises(ValueError, match=error):
+            agent.run("How do I run this project's tests?")
+
+    assert len(requests) == 1
+
+
+def test_shared_gemini_model_keeps_agent_tools_separate() -> None:
+    requests: list[httpx.Request] = []
+    text = "read_project_readme()"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 2:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": [_readme_call()]}
+            )
+
+        answer = _model_output({"type": "text", "text": text})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        docs = Agent(model)
+        releases = Agent(model)
+
+        @docs.tool
+        def read_project_readme() -> str:
+            pytest.fail("Plain text must not execute a tool")
+
+        @releases.tool
+        def read_changelog() -> str:
+            pytest.fail("Gemini never requested the changelog")
+
+        assert docs.run("Show the README function call").output == text
+        with pytest.raises(ValueError, match="unadvertised tool"):
+            releases.run("How do I run this project's tests?")
+        assert Agent(model).run("Hello").output == text
+
+    assert len(requests) == 3
+    first, second, third = [json.loads(request.content) for request in requests]
+    assert [tool["name"] for tool in first["tools"]] == ["read_project_readme"]
+    assert [tool["name"] for tool in second["tools"]] == ["read_changelog"]
+    assert "tools" not in third
+
+
+def test_gemini_replays_signed_history_without_rerunning_tool() -> None:
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+    follow_up = "Is that in the README?"
+    tool_steps = [{"type": "thought", "signature": "tool-sig"}, _readme_call()]
+    answer_steps = [
+        _model_output({"type": "text", "text": "Run "}),
+        {"type": "thought", "signature": "answer-sig"},
+        _model_output({"type": "text", "text": "uv run --locked pytest"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": tool_steps}
+            )
+        if len(requests) == 2:
+            return httpx.Response(
+                200, json={"status": "completed", "steps": answer_steps}
+            )
+        reply = _model_output({"type": "text", "text": "Yes."})
+        return httpx.Response(200, json={"status": "completed", "steps": [reply]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        model = GeminiModel("test-model", api_key="dummy-key", client=client)
+        agent = Agent(model)
+
+        @agent.tool
+        def read_project_readme() -> str:
+            calls.append("read")
+            return "Run uv run --locked pytest"
+
+        first = agent.run("How do I run this project's tests?")
+        second = agent.run(follow_up, message_history=first.messages)
+
+    assert first.output == "Run uv run --locked pytest"
+    assert second.output == "Yes."
+    assert calls == ["read"]
+    assert len(requests) == 3
+    previous = json.loads(requests[1].content)["input"]
+    replay = json.loads(requests[2].content)["input"]
+    assert previous[1:3] == tool_steps
+    assert replay == [
+        *previous,
+        *answer_steps,
+        {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
+    ]

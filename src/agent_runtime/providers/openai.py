@@ -1,5 +1,4 @@
 import json
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast
@@ -7,6 +6,7 @@ from typing import cast
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._json import decode_json
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,7 @@ class OpenAIModel:
         response.raise_for_status()
 
         try:
-            body = _decode_json(response.content)
+            body = decode_json(response.content)
         except ValueError as exc:
             raise ValueError("OpenAI response contains invalid JSON") from exc
 
@@ -128,29 +128,6 @@ def _require_array(value: object, field: str) -> list[object]:
     return cast(list[object], value)
 
 
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("JSON must contain only finite numbers")
-    return number
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("Duplicate key in JSON object")
-    return obj
-
-
-def _decode_json(raw: str | bytes) -> object:
-    return json.loads(
-        raw,
-        parse_float=_finite_float,
-        parse_constant=_finite_float,
-        object_pairs_hook=_unique_object,
-    )
-
-
 def _parse_function_call(item: dict[str, object]) -> ToolCall:
     if item.get("type") != "function_call":
         raise ValueError("Expected an OpenAI function call")
@@ -168,7 +145,7 @@ def _parse_function_call(item: dict[str, object]) -> ToolCall:
     if not isinstance(raw, str):
         raise ValueError("Function arguments must be a JSON string")
 
-    arguments = _require_object(_decode_json(raw), "Function arguments")
+    arguments = _require_object(decode_json(raw), "Function arguments")
     return ToolCall(call_id=call_id, name=name, arguments=arguments)
 
 
