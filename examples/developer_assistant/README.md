@@ -85,7 +85,16 @@ The first turn asks for the full Python version specifier. The second turn recei
 
 In each successful conversation, the model requested `read_python_requirement` on the first question and `read_development_checks` on the second. Each call had empty arguments and a matching result ID. We checked the HTTP inputs against the files and counted file opens separately from the displayed transcript. This distinguished replaying the previous result from running the tool again.
 
-We also ran one live report per provider with the report logic from the checkout and the CLI changes loaded in memory. OpenAI (`gpt-5.4-nano-2026-03-17`) and Gemini (`gemini-3.5-flash-lite`) each returned four HTTP 200 responses. Each run opened each file once and produced the single JSON object shown above. Request three included the first exchange and request four included the documented pytest command. We checked the saved CLI separately with simulated HTTP responses for both adapters.
+### Live reports with the 0.2.0 wheel
+
+On Python 3.15.2, we installed the locally built wheel and ran the saved CLI from the matching source distribution at commit `4cdb463`. Both reports exited with status 0 and printed only the [expected JSON](#get-a-json-project-report) to stdout. We checked both fields against the checkout.
+
+| Provider | Requested model | HTTP responses | Tool executions | File reads |
+| --- | --- | --- | --- | --- |
+| OpenAI | `gpt-5.4-nano` | 4 × 200 | 2 | 1 per file |
+| Gemini | `gemini-3.5-flash-lite` | 4 × 200 | 2 | 1 per file |
+
+We counted HTTP attempts, tool invocations and file opens separately. In each run, the first response triggered a read of `pyproject.toml`. Request three carried that result forward without opening the file again. The third response triggered a read of `README.md`, and request four included both tool results. The assistant returned the test command without running it.
 
 These observations describe individual runs. Model choices and answers can vary. Routine tests make no live provider requests.
 
