@@ -88,6 +88,41 @@ def test_http_failure_propagates_without_retrying(status_code: int | None) -> No
     assert attempts == 1
 
 
+@pytest.mark.parametrize(
+    "status_code", [307, 429, 503, pytest.param(None, id="timeout")]
+)
+def test_async_http_failure_without_retry(status_code: int | None) -> None:
+    requests: list[httpx.Request] = []
+    timeout = httpx.ReadTimeout("Simulated read timeout")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status_code is None:
+            raise timeout
+        if status_code == 307:
+            return httpx.Response(307, headers={"Location": "https://example.test/"})
+        return httpx.Response(status_code, content=b"Upstream error")
+
+    async def scenario() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(
+            transport=transport, follow_redirects=True
+        ) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            with pytest.raises(httpx.HTTPError) as raised:
+                await AsyncAgent(model).run("I was charged twice.")
+
+            if status_code is None:
+                assert raised.value is timeout
+            else:
+                assert isinstance(raised.value, httpx.HTTPStatusError)
+                assert raised.value.response.status_code == status_code
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
+
+
 def _assistant_output(*parts: dict[str, object]) -> dict[str, object]:
     return {
         "type": "message",
