@@ -1,11 +1,12 @@
+import asyncio
 import json
 
 import httpx
 import pytest
 
-from agent_runtime import Agent, RunResult
+from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role
-from agent_runtime.providers.openai import OpenAIModel
+from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
 
 
 def test_request_translation_and_authentication_failure() -> None:
@@ -94,6 +95,49 @@ def _assistant_output(*parts: dict[str, object]) -> dict[str, object]:
         "status": "completed",
         "content": list(parts),
     }
+
+
+def test_async_agent_yields_while_waiting_for_openai() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        requests: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            started.set()
+            await release.wait()
+            output = _assistant_output({"type": "output_text", "text": "Billing"})
+            return httpx.Response(200, json={"status": "completed", "output": [output]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, system_prompt="Route support tickets.")
+            pending = asyncio.create_task(agent.run("I was charged twice."))
+
+            await started.wait()
+            assert not pending.done()
+            release.set()
+
+            result = await pending
+            assert result.output == "Billing"
+            assert not client.is_closed
+
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.headers["authorization"] == "Bearer dummy-key"
+        assert json.loads(request.content) == {
+            "model": "test-model",
+            "input": [
+                {"role": "system", "content": "Route support tickets."},
+                {"role": "user", "content": "I was charged twice."},
+            ],
+            "store": False,
+        }
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
 def test_agent_sends_previous_turn_in_second_request() -> None:
