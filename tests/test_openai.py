@@ -140,6 +140,38 @@ def test_async_agent_yields_while_waiting_for_openai() -> None:
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
+def test_async_agent_sends_previous_turn_in_second_request() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        text = "Billing" if len(requests) == 1 else "Both charge dates."
+        output = _assistant_output({"type": "output_text", "text": text})
+        return httpx.Response(200, json={"status": "completed", "output": [output]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, system_prompt="Route support tickets.")
+            first = await agent.run("I was charged twice.")
+            assert len(requests) == 1
+            second = await agent.run(
+                "What should I include?", message_history=first.messages
+            )
+            assert second.output == "Both charge dates."
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["input"] == [
+        {"role": "system", "content": "Route support tickets."},
+        {"role": "user", "content": "I was charged twice."},
+        {"role": "assistant", "content": "Billing"},
+        {"role": "user", "content": "What should I include?"},
+    ]
+
+
 def test_agent_sends_previous_turn_in_second_request() -> None:
     requests: list[httpx.Request] = []
 
