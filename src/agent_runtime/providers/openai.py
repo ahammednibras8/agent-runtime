@@ -52,6 +52,34 @@ class OpenAIModel:
         return _read_response(response, tools=tools)
 
 
+class AsyncOpenAIModel:
+    """Await one text reply from the OpenAI Responses API."""
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        api_key: str,
+        client: httpx.AsyncClient,
+    ) -> None:
+        self._model_name = model_name
+        self._api_key = api_key
+        self._client = client
+
+    async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+        payload = _build_payload(self._model_name, messages, tools={})
+
+        response = await self._client.post(
+            "https://api.openai.com/v1/responses",
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            json=payload,
+            follow_redirects=False,
+        )
+        reply = _read_response(response, tools={})
+        assert isinstance(reply, Message)
+        return reply
+
+
 def _build_payload(
     model_name: str,
     messages: Sequence[ConversationItem],
