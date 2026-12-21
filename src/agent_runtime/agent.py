@@ -11,7 +11,7 @@ from agent_runtime.messages import (
     ToolCall,
     ToolResult,
 )
-from agent_runtime.models import Model, ToolAwareModel
+from agent_runtime.models import AsyncModel, Model, ToolAwareModel
 from agent_runtime.providers._json import decode_json
 
 
@@ -194,3 +194,26 @@ class Agent:
             raise TypeError(f"Tool {name!r} cannot be async or a generator")
 
         return func(**validated)
+
+
+class AsyncAgent:
+    """Run one asynchronous model turn without executing tools."""
+
+    def __init__(self, model: AsyncModel, *, system_prompt: str | None = None) -> None:
+        self._model = model
+        self._system_prompt = system_prompt
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        message_history: Sequence[ConversationItem] | None = None,
+    ) -> RunResult:
+        """Await one text reply and return the full transcript."""
+        inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
+        response = await self._model.generate_async(inputs)
+
+        if isinstance(response, ToolCall):
+            raise RuntimeError("AsyncAgent does not support tool calls")
+
+        return _finish_run(inputs, response)
