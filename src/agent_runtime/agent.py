@@ -28,6 +28,17 @@ class RunResult:
         return output_type.model_validate(data, strict=True)
 
 
+def _finish_run(inputs: tuple[ConversationItem, ...], response: Message) -> RunResult:
+    """Validate the assistant reply and append it to the transcript."""
+    if response.role is not Role.ASSISTANT:
+        raise ValueError(f"Expected an assistant reply, got {response.role!r}")
+
+    return RunResult(
+        output=response.content,
+        messages=inputs + (response,),
+    )
+
+
 class Agent:
     """Run a synchronous model with bounded, sequential tool execution."""
 
@@ -157,13 +168,7 @@ class Agent:
                 inputs = inputs + (response, tool_result)
                 continue
 
-            if response.role is not Role.ASSISTANT:
-                raise ValueError(f"Expected an assistant reply, got {response.role!r}")
-
-            return RunResult(
-                output=response.content,
-                messages=inputs + (response,),
-            )
+            return _finish_run(inputs, response)
 
     def validate_tool_args(
         self, name: str, arguments: dict[str, object]
