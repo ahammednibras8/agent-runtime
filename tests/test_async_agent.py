@@ -1,9 +1,10 @@
 import asyncio
 from collections.abc import Sequence
+from unittest.mock import patch
 
 import pytest
 
-from agent_runtime import AsyncAgent, RunResult
+from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel
 
@@ -80,4 +81,17 @@ def test_async_run_propagates_the_original_exception_without_retrying() -> None:
         asyncio.run(AsyncAgent(model).run(user.content))
 
     assert raised.value is failure
+    assert model.requests == [(user,)]
+
+
+def test_async_run_rejects_tool_calls_without_execution() -> None:
+    call = ToolCall(call_id="1", name="refund", arguments={"amount": 50})
+    model = StubAsyncModel(call)
+    user = Message(Role.USER, "I was charged twice")
+
+    with patch.object(Agent, "execute_tool") as execute:
+        with pytest.raises(RuntimeError, match="does not support tool calls"):
+            asyncio.run(AsyncAgent(model).run(user.content))
+
+    execute.assert_not_called()
     assert model.requests == [(user,)]
