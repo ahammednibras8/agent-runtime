@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** You can [await a single text reply offline](#await-a-single-text-reply-offline) with `AsyncAgent` in this checkout. The v0.2.0 release wheel does not include this API.
+**In development for v0.3.** In this checkout, `AsyncAgent` can await one text reply [offline](#await-a-single-text-reply-offline) or [from OpenAI Responses](#await-a-text-reply-from-openai). The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -235,12 +235,53 @@ PY
 
 Awaiting `agent.run(...)` gives you the same `RunResult` type as a synchronous run. Pass `message_history=result.messages` to [continue the conversation](#continue-or-branch-a-conversation). Both runners apply the same system prompt and assistant role checks.
 
-An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. The agent awaits one reply, propagates model errors without retrying, and raises `RuntimeError` if the model requests a tool. It never executes tools. Use `Agent` with the synchronous OpenAI and Gemini adapters.
+An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. The agent awaits one reply, propagates model errors without retrying, and raises `RuntimeError` if the model returns a `ToolCall`. It never executes tools. For tool execution, use `Agent` with the synchronous [OpenAI](#run-with-openai) or [Gemini](#run-with-gemini) adapter.
 
 The mock replies immediately. To see another task make progress while a reply is pending, run the [test that pauses the model with asyncio events](tests/test_async_agent.py).
 
 ```bash
 uv run --locked pytest -q tests/test_async_agent.py::test_other_task_can_progress_while_model_waits
+```
+
+### Await a text reply from OpenAI
+
+From a [development checkout](#set-up-a-development-checkout), set `OPENAI_API_KEY` in your environment and set `OPENAI_MODEL` to a Responses API model available to your project. This example sends the routing instruction and ticket below to OpenAI in **one live request** that may incur charges. The model's answer can vary.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+import os
+
+import httpx
+
+from agent_runtime import AsyncAgent
+from agent_runtime.providers.openai import AsyncOpenAIModel
+
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        model = AsyncOpenAIModel(
+            model_name=os.environ["OPENAI_MODEL"],
+            api_key=os.environ["OPENAI_API_KEY"],
+            client=client,
+        )
+        agent = AsyncAgent(model, system_prompt="Route support tickets.")
+        result = await agent.run("I was charged twice.")
+        print(result.output)
+
+
+asyncio.run(main())
+PY
+```
+
+Your application owns the HTTPX client. Reuse it for more runs inside the `async with` block, which closes the client on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`.
+
+`AsyncOpenAIModel` waits for one complete text reply per run. It does not stream or offer tools. It raises `ValueError` for malformed replies, incomplete responses and unexpected tool requests. It disables redirects and propagates HTTP and transport errors without adding retries.
+
+To verify the adapter without credentials or network access, run the [mock HTTP tests](tests/test_openai.py). One test pauses the response so another task can run while the request is pending.
+
+```bash
+uv run --offline --locked pytest -q tests/test_openai.py -k async
 ```
 
 ### Validate a JSON reply with Pydantic
