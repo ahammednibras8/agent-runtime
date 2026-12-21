@@ -1,9 +1,25 @@
 import asyncio
 from collections.abc import Sequence
 
+import pytest
+
 from agent_runtime import AsyncAgent, RunResult
-from agent_runtime.messages import ConversationItem, Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel
+
+
+class StubAsyncModel:
+    def __init__(self, outcome: Message | ToolCall | Exception) -> None:
+        self.outcome = outcome
+        self.requests: list[tuple[ConversationItem, ...]] = []
+
+    async def generate_async(
+        self, messages: Sequence[ConversationItem]
+    ) -> Message | ToolCall:
+        self.requests.append(tuple(messages))
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
 
 
 def test_async_run_preserves_history_and_returns_full_transcript() -> None:
@@ -53,3 +69,15 @@ def test_other_task_can_progress_while_model_waits() -> None:
         assert result.messages[0] == previous
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_async_run_propagates_the_original_exception_without_retrying() -> None:
+    failure = TimeoutError("Model timed out")
+    model = StubAsyncModel(failure)
+    user = Message(Role.USER, "I was charged twice")
+
+    with pytest.raises(TimeoutError) as raised:
+        asyncio.run(AsyncAgent(model).run(user.content))
+
+    assert raised.value is failure
+    assert model.requests == [(user,)]
