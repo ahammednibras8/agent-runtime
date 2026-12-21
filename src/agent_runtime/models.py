@@ -16,6 +16,10 @@ class MockModel:
         self.requests.append(tuple(messages))
         return Message(role=Role.ASSISTANT, content=self.response)
 
+    async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+        """Return the configured reply and record the request when awaited."""
+        return self.generate(messages)
+
 
 class Model(Protocol):
     """Describe a synchronous conversation model."""

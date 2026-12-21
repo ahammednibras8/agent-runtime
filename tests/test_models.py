@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from agent_runtime.messages import Message, Role
@@ -49,3 +51,16 @@ def test_mock_instances_have_independent_histories() -> None:
 
     assert first.requests == [(first_message,)]
     assert second.requests == [(second_message,)]
+
+
+def test_mock_records_request_when_awaited() -> None:
+    model = MockModel("Billing")
+    user = Message(role=Role.USER, content="I was charged twice")
+
+    pending = model.generate_async([user])
+    assert model.requests == []
+
+    reply = asyncio.run(pending)
+
+    assert model.requests == [(user,)]
+    assert reply == Message(role=Role.ASSISTANT, content="Billing")
