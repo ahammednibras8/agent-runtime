@@ -28,6 +28,27 @@ class RunResult:
         return output_type.model_validate(data, strict=True)
 
 
+def _prepare_inputs(
+    prompt: str,
+    message_history: Sequence[ConversationItem] | None,
+    system_prompt: str | None,
+) -> tuple[ConversationItem, ...]:
+    """Validate history and build the initial model request."""
+    history = () if message_history is None else tuple(message_history)
+
+    for index, message in enumerate(history):
+        if isinstance(message, Message) and message.role is Role.SYSTEM and index != 0:
+            raise ValueError("History supports only one leading system message")
+
+    if history and isinstance(history[0], Message) and history[0].role is Role.SYSTEM:
+        if system_prompt is not None and history[0].content != system_prompt:
+            raise ValueError("History system prompt conflicts with Agent system prompt")
+    elif system_prompt is not None:
+        history = (Message(role=Role.SYSTEM, content=system_prompt),) + history
+
+    return history + (Message(role=Role.USER, content=prompt),)
+
+
 def _finish_run(inputs: tuple[ConversationItem, ...], response: Message) -> RunResult:
     """Validate the assistant reply and append it to the transcript."""
     if response.role is not Role.ASSISTANT:
@@ -111,39 +132,7 @@ class Agent:
         if type(max_tool_calls) is not int or max_tool_calls < 0:
             raise ValueError("max_tool_calls must be a non-negative integer")
 
-        if message_history is None:
-            history = ()
-        else:
-            history = tuple(message_history)
-
-        for index, message in enumerate(history):
-            if (
-                isinstance(message, Message)
-                and message.role is Role.SYSTEM
-                and index != 0
-            ):
-                raise ValueError("History supports only one leading system message")
-
-        if (
-            history
-            and isinstance(history[0], Message)
-            and history[0].role is Role.SYSTEM
-        ):
-            if (
-                self._system_prompt is not None
-                and history[0].content != self._system_prompt
-            ):
-                raise ValueError(
-                    "History system prompt conflicts with Agent system prompt"
-                )
-        elif self._system_prompt is not None:
-            history = (
-                Message(role=Role.SYSTEM, content=self._system_prompt),
-            ) + history
-
-        inputs: tuple[ConversationItem, ...] = history + (
-            Message(role=Role.USER, content=prompt),
-        )
+        inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
         tool_calls = 0
 
         while True:
