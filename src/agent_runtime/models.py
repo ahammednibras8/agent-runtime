@@ -29,6 +29,16 @@ class Model(Protocol):
         ...
 
 
+class AsyncModel(Protocol):
+    """Describe an asynchronous conversation model."""
+
+    async def generate_async(
+        self, messages: Sequence[ConversationItem]
+    ) -> Message | ToolCall:
+        """Return an assistant message or a tool request."""
+        ...
+
+
 @runtime_checkable
 class ToolAwareModel(Model, Protocol):
     """Accept tool names and input schemas for one model request."""

@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from agent_runtime.messages import Message, Role
-from agent_runtime.models import MockModel, Model
+from agent_runtime.models import AsyncModel, MockModel, Model
 
 
 @pytest.mark.parametrize("response", ["Hello", "", "   ", " hello\n"])
@@ -54,7 +54,7 @@ def test_mock_instances_have_independent_histories() -> None:
 
 
 def test_mock_records_request_when_awaited() -> None:
-    model = MockModel("Billing")
+    model: AsyncModel = MockModel("Billing")
     user = Message(role=Role.USER, content="I was charged twice")
 
     pending = model.generate_async([user])
