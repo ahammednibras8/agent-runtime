@@ -1,7 +1,8 @@
 import asyncio
+from collections.abc import Sequence
 
 from agent_runtime import AsyncAgent, RunResult
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import ConversationItem, Message, Role
 from agent_runtime.models import MockModel
 
 
@@ -20,3 +21,35 @@ def test_async_run_preserves_history_and_returns_full_transcript() -> None:
         output="Billing",
         messages=(system, previous, user, reply),
     )
+
+
+def test_other_task_can_progress_while_model_waits() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class WaitingModel:
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                started.set()
+                await release.wait()
+                return Message(Role.ASSISTANT, "Billing")
+
+        agent = AsyncAgent(WaitingModel())
+        previous = Message(Role.USER, "I was charged twice")
+        history = [previous]
+        pending = asyncio.create_task(
+            agent.run("Who can help?", message_history=history)
+        )
+
+        await started.wait()
+        history.clear()
+        assert not pending.done()
+
+        release.set()
+        result = await pending
+        assert result.output == "Billing"
+        assert result.messages[0] == previous
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
