@@ -10,6 +10,8 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
+**In development for v0.3.** You can [await a single text reply offline](#await-a-single-text-reply-offline) with `AsyncAgent` in this checkout. The v0.2.0 release wheel does not include this API.
+
 See the [changelog](CHANGELOG.md) for features and limitations.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
@@ -76,7 +78,7 @@ The first model call requests `multiply`. The runner validates the arguments, ap
 
 ## Roadmap
 
-The v0.1 foundation and v0.2 tool-capable agent milestones are implemented. Later milestones describe planned capabilities.
+The v0.1 foundation and v0.2 tool-capable agent milestones are implemented. Work on v0.3 is underway.
 
 | Milestone | Focus | Capabilities |
 | --- | --- | --- |
@@ -206,6 +208,40 @@ Both follow-ups start from `first.messages`. To include the cost discussion in t
 The agent keeps no conversation state between runs. Omitting `message_history` or passing an empty sequence starts fresh. Each `ConversationItem` in the history can be a `Message`, `ToolCall`, or `ToolResult`. Past calls are context, not instructions to execute again. The runner takes a shallow tuple snapshot of the sequence, so nested arguments and results are still shared. Validate untrusted client data before constructing a history.
 
 History may contain one system message at the start. The runner keeps it if present, otherwise it prepends the agent's configured prompt if any. When both supply a prompt, the text must match exactly, including whitespace. An empty string counts as a prompt. Conflicting prompts, repeated system messages, and system messages after the first position raise `ValueError` before the model is called.
+
+### Await a single text reply offline
+
+Run this example from a [development checkout](#set-up-a-development-checkout). It sends a support ticket to `MockModel`, which always replies with `"Billing"` and needs no credentials.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+
+from agent_runtime import AsyncAgent
+from agent_runtime.models import MockModel
+
+
+async def main() -> None:
+    model = MockModel("Billing")
+    agent = AsyncAgent(model, system_prompt="Route support tickets.")
+    result = await agent.run("I was charged twice.")
+    print(result.output)  # Billing
+    print(len(model.requests))  # 1
+
+
+asyncio.run(main())
+PY
+```
+
+Awaiting `agent.run(...)` gives you the same `RunResult` type as a synchronous run. Pass `message_history=result.messages` to [continue the conversation](#continue-or-branch-a-conversation). Both runners apply the same system prompt and assistant role checks.
+
+An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. The agent awaits one reply, propagates model errors without retrying, and raises `RuntimeError` if the model requests a tool. It never executes tools. Use `Agent` with the synchronous OpenAI and Gemini adapters.
+
+The mock replies immediately. To see another task make progress while a reply is pending, run the [test that pauses the model with asyncio events](tests/test_async_agent.py).
+
+```bash
+uv run --locked pytest -q tests/test_async_agent.py::test_other_task_can_progress_while_model_waits
+```
 
 ### Validate a JSON reply with Pydantic
 
