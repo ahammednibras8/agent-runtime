@@ -320,6 +320,36 @@ def test_rejects_unusable_response(status: str, output: object, error: str) -> N
             model.generate((Message(role=Role.USER, content="Hi"),))
 
 
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (b"not JSON", "invalid JSON"),
+        (b'{"status":"failed","status":"completed","output":[]}', "invalid JSON"),
+        (b'{"status":"completed","output":[]}', "no output_text"),
+        (
+            b'{"status":"completed","output":[{"type":"function_call",'
+            b'"call_id":"call_1","name":"refund","arguments":"{}"}]}',
+            "unadvertised tool: 'refund'",
+        ),
+    ],
+)
+def test_async_agent_rejects_invalid_reply(body: bytes, error: str) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=body)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            with pytest.raises(ValueError, match=error):
+                await AsyncAgent(model).run("I was charged twice.")
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
+
+
 def test_rejects_invalid_json() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"not JSON")
