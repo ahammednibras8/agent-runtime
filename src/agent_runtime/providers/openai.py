@@ -41,61 +41,7 @@ class OpenAIModel:
         *,
         tools: Mapping[str, dict[str, object]],
     ) -> Message | ToolCall:
-        inputs: list[dict[str, object]] = []
-        history = iter(messages)
-
-        for item in history:
-            if isinstance(item, Message):
-                inputs.append({"role": item.role.value, "content": item.content})
-                continue
-
-            if not isinstance(item, ToolCall):
-                raise ValueError("Unexpected tool result without a call")
-
-            result = next(history, None)
-            if not isinstance(result, ToolResult) or result.call_id != item.call_id:
-                raise ValueError("Expected a matching tool result")
-
-            if isinstance(item, _OpenAIToolCall):
-                inputs.extend(item.reasoning_items)
-
-            inputs.append(
-                {
-                    "type": "function_call",
-                    "call_id": item.call_id,
-                    "name": item.name,
-                    "arguments": json.dumps(item.arguments, allow_nan=False),
-                }
-            )
-            value = result.result
-            output = (
-                value if isinstance(value, str) else json.dumps(value, allow_nan=False)
-            )
-            inputs.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": result.call_id,
-                    "output": output,
-                }
-            )
-
-        payload: dict[str, object] = {
-            "model": self._model_name,
-            "input": inputs,
-            "store": False,
-        }
-
-        if tools:
-            payload["tools"] = [
-                {
-                    "type": "function",
-                    "name": name,
-                    "parameters": schema,
-                    "strict": False,
-                }
-                for name, schema in tools.items()
-            ]
-            payload["parallel_tool_calls"] = False
+        payload = _build_payload(self._model_name, messages, tools=tools)
 
         response = self._client.post(
             "https://api.openai.com/v1/responses",
@@ -104,6 +50,69 @@ class OpenAIModel:
             follow_redirects=False,
         )
         return _read_response(response, tools=tools)
+
+
+def _build_payload(
+    model_name: str,
+    messages: Sequence[ConversationItem],
+    *,
+    tools: Mapping[str, dict[str, object]],
+) -> dict[str, object]:
+    inputs: list[dict[str, object]] = []
+    history = iter(messages)
+
+    for item in history:
+        if isinstance(item, Message):
+            inputs.append({"role": item.role.value, "content": item.content})
+            continue
+
+        if not isinstance(item, ToolCall):
+            raise ValueError("Unexpected tool result without a call")
+
+        result = next(history, None)
+        if not isinstance(result, ToolResult) or result.call_id != item.call_id:
+            raise ValueError("Expected a matching tool result")
+
+        if isinstance(item, _OpenAIToolCall):
+            inputs.extend(item.reasoning_items)
+
+        inputs.append(
+            {
+                "type": "function_call",
+                "call_id": item.call_id,
+                "name": item.name,
+                "arguments": json.dumps(item.arguments, allow_nan=False),
+            }
+        )
+        value = result.result
+        output = value if isinstance(value, str) else json.dumps(value, allow_nan=False)
+        inputs.append(
+            {
+                "type": "function_call_output",
+                "call_id": result.call_id,
+                "output": output,
+            }
+        )
+
+    payload: dict[str, object] = {
+        "model": model_name,
+        "input": inputs,
+        "store": False,
+    }
+
+    if tools:
+        payload["tools"] = [
+            {
+                "type": "function",
+                "name": name,
+                "parameters": schema,
+                "strict": False,
+            }
+            for name, schema in tools.items()
+        ]
+        payload["parallel_tool_calls"] = False
+
+    return payload
 
 
 def _read_response(
