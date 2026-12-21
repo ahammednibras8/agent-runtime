@@ -95,3 +95,25 @@ def test_async_run_rejects_tool_calls_without_execution() -> None:
 
     execute.assert_not_called()
     assert model.requests == [(user,)]
+
+
+def test_async_run_rejects_conflicting_system_prompt_before_generation() -> None:
+    model = MockModel("Billing")
+    agent = AsyncAgent(model, system_prompt="Route support tickets.")
+    history = [Message(Role.SYSTEM, "Approve refunds.")]
+
+    with pytest.raises(ValueError, match="system prompt conflicts"):
+        asyncio.run(agent.run("I was charged twice", message_history=history))
+
+    assert model.requests == []
+
+
+@pytest.mark.parametrize("role", [Role.SYSTEM, Role.USER])
+def test_async_run_rejects_non_assistant_reply(role: Role) -> None:
+    model = StubAsyncModel(Message(role, "Billing"))
+    user = Message(Role.USER, "I was charged twice")
+
+    with pytest.raises(ValueError, match="assistant reply"):
+        asyncio.run(AsyncAgent(model).run(user.content))
+
+    assert model.requests == [(user,)]
