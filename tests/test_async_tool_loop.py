@@ -121,3 +121,38 @@ def test_async_run_propagates_payment_timeout_without_retrying() -> None:
     assert raised.value is failure
     assert calls == ["pay_123"]
     assert model.requests == [(user,)]
+
+
+def test_cancelling_run_stops_payment_lookup_without_retrying() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        user = Message(Role.USER, "I was charged twice.")
+        call = ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+        model = ScriptedModel(call)
+        agent = AsyncAgent(model)
+        calls: list[str] = []
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            pytest.fail("The lookup should have been cancelled")
+
+        pending = asyncio.create_task(agent.run(user.content))
+        await started.wait()
+        pending.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        assert cancelled.is_set()
+        assert calls == ["pay_123"]
+        assert model.requests == [(user,)]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
