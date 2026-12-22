@@ -168,6 +168,74 @@ def test_async_agent_replays_signed_history() -> None:
     }
 
 
+def test_async_gemini_payment_lookup() -> None:
+    prompt = "Is payment pay_123 paid?"
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+    call = {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "lookup_payment",
+        "arguments": {"payment_id": "pay_123"},
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": [call]}
+            )
+        answer = _model_output({"type": "text", "text": "Payment is paid."})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                calls.append(payment_id)
+                return "paid"
+
+            result = await agent.run(prompt, max_tool_calls=1)
+            assert result.output == "Payment is paid."
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+
+    assert calls == ["pay_123"]
+    assert len(requests) == 2
+    first, second = [json.loads(request.content) for request in requests]
+    assert first["store"] is False and second["store"] is False
+    assert first.get("tools") == [
+        {
+            "type": "function",
+            "name": "lookup_payment",
+            "parameters": {
+                "type": "object",
+                "properties": {"payment_id": {"type": "string"}},
+                "required": ["payment_id"],
+                "additionalProperties": False,
+            },
+        }
+    ]
+    assert second["tools"] == first["tools"]
+    assert first["input"] == [
+        {"type": "user_input", "content": [{"type": "text", "text": prompt}]}
+    ]
+    assert second["input"] == [
+        *first["input"],
+        call,
+        {
+            "type": "function_result",
+            "name": "lookup_payment",
+            "call_id": "call_42",
+            "result": "paid",
+        },
+    ]
+
+
 def test_agent_sends_previous_turn_in_second_request() -> None:
     requests: list[httpx.Request] = []
 
