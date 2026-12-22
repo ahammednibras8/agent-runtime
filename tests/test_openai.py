@@ -596,3 +596,41 @@ def test_async_openai_payment_lookup() -> None:
         call,
         {"type": "function_call_output", "call_id": "call_42", "output": "paid"},
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "error"),
+    [
+        ("refund_payment", '{"payment_id": "pay_123"}', "unadvertised tool"),
+        ("lookup_payment", '{"payment_id": 123}', "Invalid argument 'payment_id'"),
+    ],
+)
+def test_async_openai_rejects_invalid_call(
+    name: str, arguments: str, error: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        call = {
+            "type": "function_call",
+            "call_id": "call_42",
+            "name": name,
+            "arguments": arguments,
+        }
+        return httpx.Response(200, json={"status": "completed", "output": [call]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                pytest.fail("Invalid request reached lookup_payment")
+
+            with pytest.raises(ValueError, match=error):
+                await agent.run("Is pay_123 paid?", max_tool_calls=1)
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
