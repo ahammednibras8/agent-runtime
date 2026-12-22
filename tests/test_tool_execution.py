@@ -1,8 +1,9 @@
+import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
 
 import pytest
 
-from agent_runtime import Agent
+from agent_runtime import Agent, AsyncAgent
 from agent_runtime.models import MockModel
 
 
@@ -99,4 +100,39 @@ def test_execute_tool_rejects_async_and_generator_functions(
     with pytest.raises(TypeError, match=func.__name__):
         agent.execute_tool(func.__name__, {})
 
+    assert model.requests == []
+
+
+def test_async_execute_tool_runs_only_valid_lookups() -> None:
+    model = MockModel("OK")
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return {"pay_123": "paid"}[payment_id]
+
+    async def scenario() -> None:
+        args: dict[str, object] = {"payment_id": "pay_123"}
+
+        # Valid lookup
+        result = await agent.execute_tool("lookup_payment", args)
+        assert result == "paid"
+
+        # Invalid payment ID
+        with pytest.raises(ValueError, match="payment_id"):
+            await agent.execute_tool("lookup_payment", {"payment_id": 123})
+
+        # Missing payment ID
+        with pytest.raises(TypeError, match="payment_id"):
+            await agent.execute_tool("lookup_payment", {})
+
+        # Unknown tool
+        with pytest.raises(KeyError, match="missing"):
+            await agent.execute_tool("missing", args)
+
+    asyncio.run(scenario())
+
+    assert calls == ["pay_123"]
     assert model.requests == []
