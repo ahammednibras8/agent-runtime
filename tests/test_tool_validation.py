@@ -1,6 +1,6 @@
 import pytest
 
-from agent_runtime import Agent
+from agent_runtime import Agent, AsyncAgent
 from agent_runtime.models import MockModel
 
 
@@ -70,3 +70,39 @@ def test_validation_rejects_unknown_tools_and_unsupported_signatures() -> None:
         agent.validate_tool_args("positional", {"value": 4})
     with pytest.raises(TypeError, match="values"):
         agent.validate_tool_args("total", {"values": [4]})
+
+
+def test_async_tool_schema_and_validation_leave_lookup_idle() -> None:
+    # Arrange
+    model = MockModel("OK")
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return {"pay_123": "paid"}[payment_id]
+
+    # Check the generated schema
+    assert agent.tool_schema("lookup_payment") == {
+        "type": "object",
+        "properties": {"payment_id": {"type": "string"}},
+        "required": ["payment_id"],
+        "additionalProperties": False,
+    }
+
+    # Check valid arguments
+    args: dict[str, object] = {"payment_id": "pay_123"}
+    assert agent.validate_tool_args("lookup_payment", args) == args
+
+    # Check incorrect argument type
+    with pytest.raises(ValueError, match="payment_id"):
+        agent.validate_tool_args("lookup_payment", {"payment_id": 123})
+
+    # Check missing argument
+    with pytest.raises(TypeError, match="payment_id"):
+        agent.validate_tool_args("lookup_payment", {})
+
+    # Check that nothing executed
+    assert calls == []
+    assert model.requests == []
