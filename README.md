@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can await one text reply [offline](#await-a-single-text-reply-offline) or [from OpenAI Responses](#await-a-text-reply-from-openai). The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can await one text reply [offline](#await-a-single-text-reply-offline), [from OpenAI Responses](#await-a-text-reply-from-openai), or [from Gemini Interactions](#await-a-text-reply-from-gemini). The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -282,6 +282,47 @@ To verify the adapter without credentials or network access, run the [mock HTTP 
 
 ```bash
 uv run --offline --locked pytest -q tests/test_openai.py -k async
+```
+
+### Await a text reply from Gemini
+
+From a [development checkout](#set-up-a-development-checkout), set `GEMINI_API_KEY` in your environment and set `GEMINI_MODEL` to a model available to your project through [Gemini Interactions v1](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1). This example sends the routing instruction and ticket below to Gemini in **one live request** that may incur charges. The answer can vary.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+import os
+
+import httpx
+
+from agent_runtime import AsyncAgent
+from agent_runtime.providers.gemini import AsyncGeminiModel
+
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        model = AsyncGeminiModel(
+            model_name=os.environ["GEMINI_MODEL"],
+            api_key=os.environ["GEMINI_API_KEY"],
+            client=client,
+        )
+        agent = AsyncAgent(model, system_prompt="Route support tickets.")
+        result = await agent.run("I was charged twice.")
+        print(result.output)
+
+
+asyncio.run(main())
+PY
+```
+
+Your application owns the HTTPX client. Reuse it inside the `async with` block, which closes it on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`. This preserves Gemini's ordered steps and [thought signatures](https://aistudio.google.com/docs/thinking#stateless-mode). The displayed text in `result.output` omits those signatures.
+
+`AsyncGeminiModel` waits for one complete text reply. It does not stream or offer tools. Malformed replies and unexpected function calls raise `ValueError`. The adapter disables redirects and propagates HTTP and transport errors without adding retries.
+
+Run the [async Gemini tests](tests/test_gemini.py) without credentials or network access. They check signed history on a second request, simulate failures, and pause a response to show that another task can run while Gemini is pending.
+
+```bash
+uv run --offline --locked pytest -q tests/test_gemini.py -k async
 ```
 
 ### Validate a JSON reply with Pydantic
