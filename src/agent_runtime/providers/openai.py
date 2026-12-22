@@ -53,7 +53,7 @@ class OpenAIModel:
 
 
 class AsyncOpenAIModel:
-    """Await one text reply from the OpenAI Responses API."""
+    """Send asynchronous text and tool requests to the OpenAI Responses API."""
 
     def __init__(
         self,

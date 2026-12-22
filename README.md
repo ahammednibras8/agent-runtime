@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [run an async tool loop offline](#run-an-async-tool-loop-offline) with a custom model or [await a single text reply](#await-a-single-text-reply-offline). The async [OpenAI Responses](#await-a-text-reply-from-openai) and [Gemini Interactions](#await-a-text-reply-from-gemini) adapters support text only. The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline) or [run an async tool loop](#run-an-async-tool-loop-offline) with a custom model. The async OpenAI Responses adapter supports [text replies](#await-a-text-reply-from-openai) and [sequential tool calls](#run-an-async-tool-with-openai). The async [Gemini Interactions adapter](#await-a-text-reply-from-gemini) supports text only. The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -340,9 +340,62 @@ PY
 
 Your application owns the HTTPX client. Reuse it for more runs inside the `async with` block, which closes the client on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`.
 
-`AsyncOpenAIModel` waits for one complete text reply per run. It does not stream or offer tools. It raises `ValueError` for malformed replies, incomplete responses and unexpected tool requests. It disables redirects and propagates HTTP and transport errors without adding retries.
+With no tools registered, `AsyncAgent` makes one request and waits for a complete text reply. `AsyncOpenAIModel` raises `ValueError` for malformed replies, incomplete responses and requests for unadvertised tools. It disables redirects and propagates HTTP and transport errors without adding retries.
 
-To verify the adapter without credentials or network access, run the [mock HTTP tests](tests/test_openai.py). One test pauses the response so another task can run while the request is pending.
+### Run an async tool with OpenAI
+
+This example uses the same synthetic payment as the [offline tool loop](#run-an-async-tool-loop-offline). The lookup runs locally and never contacts a payment service. OpenAI receives the prompt, tool schema and, if the model requests the lookup, its result.
+
+From a [development checkout](#set-up-a-development-checkout), set `OPENAI_API_KEY` in your environment and choose a Responses API model that supports function calling for `OPENAI_MODEL`. Running this example makes **up to two live requests** that may incur charges.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+import os
+
+import httpx
+
+from agent_runtime import AsyncAgent
+from agent_runtime.providers.openai import AsyncOpenAIModel
+
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        model = AsyncOpenAIModel(
+            model_name=os.environ["OPENAI_MODEL"],
+            api_key=os.environ["OPENAI_API_KEY"],
+            client=client,
+        )
+        agent = AsyncAgent(model)
+        calls: list[str] = []
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            return {"pay_123": "paid"}[payment_id]
+
+        result = await agent.run(
+            "Is synthetic payment pay_123 paid? Call lookup_payment exactly once "
+            "with payment_id pay_123. After receiving the tool result, answer in "
+            "one short sentence using the payment ID and status. "
+            "Do not call the tool again.",
+            max_tool_calls=1,
+        )
+        print("Lookup IDs:", calls)
+        print(result.output)
+
+
+asyncio.run(main())
+PY
+```
+
+Check the first line to see whether the tool ran. `Lookup IDs: ['pay_123']` means the agent awaited the lookup once. An empty list means the model answered directly.
+
+The agent advertises only its registered tools and validates arguments before execution. With `store=false`, the second request replays any encrypted reasoning items in order, followed by the function call and its result with the same `call_id`. With `max_tool_calls=1`, the model can still answer after the lookup. If it asks for another lookup, the agent raises `RuntimeError` before executing it.
+
+In a live check with `gpt-5.4-nano-2026-03-17`, both requests returned HTTP 200. The lookup ran once for `pay_123`, and the model answered “Payment ID pay_123 has status paid.” That run returned no reasoning items. The [offline tests](tests/test_openai.py) cover replay with and without those items, invalid calls and the execution limit.
+
+Run the async OpenAI tests without credentials or network access.
 
 ```bash
 uv run --offline --locked pytest -q tests/test_openai.py -k async
