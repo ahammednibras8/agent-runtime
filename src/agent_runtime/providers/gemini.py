@@ -63,6 +63,34 @@ class GeminiModel:
         return _read_response(response, tools=tools)
 
 
+class AsyncGeminiModel:
+    """Await one text reply from the Gemini Interactions v1 API."""
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        api_key: str,
+        client: httpx.AsyncClient,
+    ) -> None:
+        self._model_name = model_name
+        self._api_key = api_key
+        self._client = client
+
+    async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+        payload = _build_payload(self._model_name, messages, tools={})
+
+        response = await self._client.post(
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": self._api_key},
+            json=payload,
+            follow_redirects=False,
+        )
+        reply = _read_response(response, tools={})
+        assert isinstance(reply, Message)
+        return reply
+
+
 def _build_payload(
     model_name: str,
     messages: Sequence[ConversationItem],

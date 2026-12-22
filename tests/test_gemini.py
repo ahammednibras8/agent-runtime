@@ -1,11 +1,12 @@
+import asyncio
 import json
 
 import httpx
 import pytest
 
-from agent_runtime import Agent, RunResult
+from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role
-from agent_runtime.providers.gemini import GeminiModel
+from agent_runtime.providers.gemini import AsyncGeminiModel, GeminiModel
 
 
 def test_request_translation_and_authentication_failure() -> None:
@@ -76,6 +77,65 @@ def test_request_translation_and_authentication_failure() -> None:
 
 def _model_output(*parts: dict[str, object]) -> dict[str, object]:
     return {"type": "model_output", "content": list(parts)}
+
+
+def test_async_agent_replays_signed_history() -> None:
+    requests: list[httpx.Request] = []
+    ticket = "I was charged twice."
+    follow_up = "What should I include?"
+    signed_steps = [
+        {"type": "thought", "signature": "billing-sig"},
+        _model_output({"type": "text", "text": "Billing"}),
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "completed", "steps": signed_steps}
+            )
+        answer = _model_output({"type": "text", "text": "Both charge dates."})
+        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, system_prompt="Route support tickets.")
+            first = await agent.run(ticket)
+            assert first.output == "Billing"
+            assert len(requests) == 1
+            second = await agent.run(follow_up, message_history=first.messages)
+            assert second.output == "Both charge dates."
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+
+    assert len(requests) == 2
+    for request in requests:
+        assert request.method == "POST"
+        assert (
+            str(request.url)
+            == "https://generativelanguage.googleapis.com/v1/interactions"
+        )
+        assert request.headers["x-goog-api-key"] == "dummy-key"
+        assert "api-revision" not in request.headers
+
+    first_input = {"type": "user_input", "content": [{"type": "text", "text": ticket}]}
+    first_payload = {
+        "model": "test-model",
+        "system_instruction": "Route support tickets.",
+        "input": [first_input],
+        "store": False,
+    }
+    assert json.loads(requests[0].content) == first_payload
+    assert json.loads(requests[1].content) == {
+        **first_payload,
+        "input": [
+            first_input,
+            *signed_steps,
+            {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
+        ],
+    }
 
 
 def test_agent_sends_previous_turn_in_second_request() -> None:
