@@ -554,9 +554,16 @@ def test_shared_model_keeps_text_and_tools_separate() -> None:
     }
 
 
-def test_async_openai_payment_lookup() -> None:
+@pytest.mark.parametrize("reasoning_count", [0, 2])
+def test_async_openai_payment_lookup(reasoning_count: int) -> None:
     requests: list[httpx.Request] = []
     calls: list[str] = []
+
+    reasoning: list[dict[str, object]] = [
+        {"type": "reasoning", "summary": [], "encrypted_content": f"opaque-{i}"}
+        for i in range(reasoning_count)
+    ]
+
     call = {
         "type": "function_call",
         "name": "lookup_payment",
@@ -567,8 +574,8 @@ def test_async_openai_payment_lookup() -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        item = call if len(requests) == 1 else answer
-        return httpx.Response(200, json={"status": "completed", "output": [item]})
+        items = [*reasoning, call] if len(requests) == 1 else [answer]
+        return httpx.Response(200, json={"status": "completed", "output": items})
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -587,12 +594,17 @@ def test_async_openai_payment_lookup() -> None:
 
     assert calls == ["pay_123"]
     assert len(requests) == 2
+
     first, second = [json.loads(request.content) for request in requests]
+
     assert first["tools"][0]["name"] == "lookup_payment"
     assert first["tools"][0]["parameters"]["required"] == ["payment_id"]
     assert first["parallel_tool_calls"] is False
+    assert first["store"] is False and second["store"] is False
+    assert second["tools"] == first["tools"]
     assert second["input"] == [
         {"role": "user", "content": "Is pay_123 paid?"},
+        *reasoning,
         call,
         {"type": "function_call_output", "call_id": "call_42", "output": "paid"},
     ]
