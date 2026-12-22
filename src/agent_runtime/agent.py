@@ -60,12 +60,8 @@ def _finish_run(inputs: tuple[ConversationItem, ...], response: Message) -> RunR
     )
 
 
-class Agent:
-    """Run a synchronous model with bounded, sequential tool execution."""
-
-    def __init__(self, model: Model, *, system_prompt: str | None = None) -> None:
-        self._model = model
-        self._system_prompt = system_prompt
+class _ToolRegistry:
+    def __init__(self) -> None:
         self._tools: dict[str, Callable[..., object]] = {}
 
     def tool[F: Callable[..., object]](self, func: F) -> F:
@@ -117,6 +113,37 @@ class Agent:
         _, schema = self._tool_spec(name)
         return schema
 
+    def validate_tool_args(
+        self, name: str, arguments: dict[str, object]
+    ) -> dict[str, object]:
+        """Validate arguments without executing the tool."""
+        signature, _ = self._tool_spec(name)
+
+        bound = signature.bind(**arguments)
+        bound.apply_defaults()
+
+        validated: dict[str, object] = {}
+
+        for key, value in bound.arguments.items():
+            annotation = signature.parameters[key].annotation
+            adapter = TypeAdapter[object](annotation)
+
+            try:
+                validated[key] = adapter.validate_python(value, strict=True)
+            except ValidationError as exc:
+                raise ValueError(f"Invalid argument {key!r}") from exc
+
+        return validated
+
+
+class Agent(_ToolRegistry):
+    """Run a synchronous model with bounded, sequential tool execution."""
+
+    def __init__(self, model: Model, *, system_prompt: str | None = None) -> None:
+        self._model = model
+        self._system_prompt = system_prompt
+        super().__init__()
+
     def run(
         self,
         prompt: str,
@@ -159,28 +186,6 @@ class Agent:
 
             return _finish_run(inputs, response)
 
-    def validate_tool_args(
-        self, name: str, arguments: dict[str, object]
-    ) -> dict[str, object]:
-        """Validate arguments without executing the tool."""
-        signature, _ = self._tool_spec(name)
-
-        bound = signature.bind(**arguments)
-        bound.apply_defaults()
-
-        validated: dict[str, object] = {}
-
-        for key, value in bound.arguments.items():
-            annotation = signature.parameters[key].annotation
-            adapter = TypeAdapter[object](annotation)
-
-            try:
-                validated[key] = adapter.validate_python(value, strict=True)
-            except ValidationError as exc:
-                raise ValueError(f"Invalid argument {key!r}") from exc
-
-        return validated
-
     def execute_tool(self, name: str, arguments: dict[str, object]) -> object:
         """Validate arguments and execute a registered tool once."""
         validated = self.validate_tool_args(name, arguments)
@@ -196,25 +201,19 @@ class Agent:
         return func(**validated)
 
 
-class AsyncAgent:
+class AsyncAgent(_ToolRegistry):
     """Run one asynchronous model turn without executing tools."""
 
     def __init__(self, model: AsyncModel, *, system_prompt: str | None = None) -> None:
         self._model = model
         self._system_prompt = system_prompt
-        self._tools: dict[str, Callable[..., object]] = {}
+        super().__init__()
 
     def tool[F: Callable[..., object]](self, func: F) -> F:
         """Register a coroutine function by name."""
         if not inspect.iscoroutinefunction(func):
             raise TypeError("AsyncAgent tools must be coroutine functions")
-
-        name = func.__name__
-        if name in self._tools:
-            raise ValueError(f"Tool {name!r} is already registered")
-
-        self._tools[name] = func
-        return func
+        return super().tool(func)
 
     async def run(
         self,
