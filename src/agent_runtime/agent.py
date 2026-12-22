@@ -202,6 +202,19 @@ class AsyncAgent:
     def __init__(self, model: AsyncModel, *, system_prompt: str | None = None) -> None:
         self._model = model
         self._system_prompt = system_prompt
+        self._tools: dict[str, Callable[..., object]] = {}
+
+    def tool[F: Callable[..., object]](self, func: F) -> F:
+        """Register a coroutine function by name."""
+        if not inspect.iscoroutinefunction(func):
+            raise TypeError("AsyncAgent tools must be coroutine functions")
+
+        name = func.__name__
+        if name in self._tools:
+            raise ValueError(f"Tool {name!r} is already registered")
+
+        self._tools[name] = func
+        return func
 
     async def run(
         self,

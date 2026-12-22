@@ -1,8 +1,9 @@
+import asyncio
 from typing import assert_type
 
 import pytest
 
-from agent_runtime import Agent
+from agent_runtime import Agent, AsyncAgent
 from agent_runtime.models import MockModel
 
 
@@ -42,3 +43,31 @@ def test_duplicate_name_keeps_original_tool_and_is_local_to_one_agent() -> None:
 
     assert agent._tools["double"] is double  # pyright: ignore[reportPrivateUsage]
     assert other.tool(replacement) is replacement
+
+
+def test_async_registration_leaves_lookup_idle_until_awaited() -> None:
+    model = MockModel("OK")
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return {"pay_123": "paid"}[payment_id]
+
+    assert agent._tools["lookup_payment"] is lookup_payment  # pyright: ignore[reportPrivateUsage]
+    assert calls == []
+
+    assert asyncio.run(lookup_payment("pay_123")) == "paid"
+    assert calls == ["pay_123"]
+    assert model.requests == []
+
+
+def test_async_registration_rejects_sync_tool() -> None:
+    agent = AsyncAgent(MockModel("OK"))
+
+    def lookup_payment(payment_id: str) -> str:
+        raise AssertionError("Registration ran the tool")
+
+    with pytest.raises(TypeError, match="coroutine"):
+        agent.tool(lookup_payment)
