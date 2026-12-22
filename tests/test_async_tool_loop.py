@@ -100,3 +100,24 @@ def test_async_run_blocks_lookups_beyond_limit(limit: int) -> None:
 
     assert calls == ["pay_123"] * limit
     assert len(model.requests) == limit + 1
+
+
+def test_async_run_propagates_payment_timeout_without_retrying() -> None:
+    user = Message(Role.USER, "I was charged twice.")
+    call = ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+    model = ScriptedModel(call)
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+    failure = TimeoutError("Payment service timed out")
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        raise failure
+
+    with pytest.raises(TimeoutError) as raised:
+        asyncio.run(agent.run(user.content))
+
+    assert raised.value is failure
+    assert calls == ["pay_123"]
+    assert model.requests == [(user,)]
