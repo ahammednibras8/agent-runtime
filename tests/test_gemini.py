@@ -79,6 +79,36 @@ def _model_output(*parts: dict[str, object]) -> dict[str, object]:
     return {"type": "model_output", "content": list(parts)}
 
 
+def test_async_agent_yields_while_waiting_for_gemini() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        requests: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            started.set()
+            await release.wait()
+            answer = _model_output({"type": "text", "text": "Billing"})
+            return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, system_prompt="Route support tickets.")
+            pending = asyncio.create_task(agent.run("I was charged twice."))
+
+            await started.wait()
+            assert not pending.done()
+            release.set()
+
+            result = await pending
+            assert result.output == "Billing"
+            assert len(requests) == 1
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
 def test_async_agent_replays_signed_history() -> None:
     requests: list[httpx.Request] = []
     ticket = "I was charged twice."
@@ -339,6 +369,39 @@ def test_rejects_unusable_response(body: object, error: str) -> None:
             model.generate((Message(role=Role.USER, content="Hi"),))
 
 
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (b"not JSON", "invalid JSON"),
+        (b'{"status":"failed","status":"completed","steps":[]}', "invalid JSON"),
+        (b'{"status":"failed"}', "Expected a completed Gemini interaction"),
+        (b'{"status":"completed","steps":[]}', "no answer text"),
+        (
+            b'{"status":"requires_action","steps":[{"type":"thought","signature":"sig"},'
+            b'{"type":"function_call","id":"call_1","name":"refund","arguments":{}}]}',
+            "unadvertised tool: 'refund'",
+        ),
+    ],
+    ids=["invalid-json", "duplicate-key", "failed", "empty-answer", "unexpected-call"],
+)
+def test_async_agent_rejects_invalid_reply(body: bytes, error: str) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=body)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            with pytest.raises(ValueError, match=error):
+                await AsyncAgent(model).run("I was charged twice.")
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
+
+
 def test_rejects_invalid_json() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"not JSON")
@@ -382,6 +445,45 @@ def test_http_failure_propagates_without_retrying(
 
         assert len(requests) == 1
         assert client.get("https://example.test/health").status_code == 204
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [307, 429, 503, None],
+    ids=["redirect", "rate-limit", "unavailable", "timeout"],
+)
+def test_async_http_failure_propagates_without_retrying(
+    status_code: int | None,
+) -> None:
+    requests: list[httpx.Request] = []
+    timeout = httpx.ReadTimeout("Simulated read timeout")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if status_code is None:
+            raise timeout
+        if status_code == 307:
+            return httpx.Response(307, headers={"Location": "https://example.test/"})
+        return httpx.Response(status_code, content=b"Upstream error")
+
+    async def scenario() -> None:
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(
+            transport=transport, follow_redirects=True
+        ) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            with pytest.raises(httpx.HTTPError) as raised:
+                await AsyncAgent(model).run("I was charged twice.")
+
+            if status_code is None:
+                assert raised.value is timeout
+            else:
+                assert isinstance(raised.value, httpx.HTTPStatusError)
+                assert raised.value.response.status_code == status_code
+            assert not client.is_closed
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
 
 
 def test_redirect_is_not_followed_when_client_enables_redirects() -> None:
