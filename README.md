@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can await one text reply [offline](#await-a-single-text-reply-offline), [from OpenAI Responses](#await-a-text-reply-from-openai), or [from Gemini Interactions](#await-a-text-reply-from-gemini). The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [run an async tool loop offline](#run-an-async-tool-loop-offline) with a custom model or [await a single text reply](#await-a-single-text-reply-offline). The async [OpenAI Responses](#await-a-text-reply-from-openai) and [Gemini Interactions](#await-a-text-reply-from-gemini) adapters support text only. The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -20,7 +20,7 @@ The package provides `Role` and `Message` in `agent_runtime.messages`. A message
 
 `Agent.run()` starts a fresh conversation by default. Pass a previous result's `messages` as `message_history` to continue it. A text reply ends the run. A structured `ToolCall` asks the runner to execute a registered function and send its result back to the model. The frozen `RunResult` contains the final assistant text and the full transcript. Use `result.parse_output()` to [validate a JSON reply with Pydantic](#validate-a-json-reply-with-pydantic).
 
-You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). Both the [OpenAI Responses adapter](#run-with-openai) and the [Gemini Interactions adapter](#run-with-gemini) support text and sequential function calls.
+You can [run a tool loop offline](#run-a-tool-loop-offline) or [register, inspect, validate, and execute tools directly](#register-validate-and-execute-tools). The synchronous [OpenAI Responses](#run-with-openai) and [Gemini Interactions](#run-with-gemini) adapters support text and sequential function calls.
 
 The [developer assistant](examples/developer_assistant/README.md) reads this project's Python requirement and test instructions. Try the offline check, then use OpenAI or Gemini for an interactive conversation or a [JSON project report](examples/developer_assistant/README.md#get-a-json-project-report). Report mode checks both fields against the tool results before printing them.
 
@@ -235,12 +235,76 @@ PY
 
 Awaiting `agent.run(...)` gives you the same `RunResult` type as a synchronous run. Pass `message_history=result.messages` to [continue the conversation](#continue-or-branch-a-conversation). Both runners apply the same system prompt and assistant role checks.
 
-An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. The agent awaits one reply, propagates model errors without retrying, and raises `RuntimeError` if the model returns a `ToolCall`. It never executes tools. For tool execution, use `Agent` with the synchronous [OpenAI](#run-with-openai) or [Gemini](#run-with-gemini) adapter.
+An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. When no tools are registered or the model lacks `generate_with_tools_async`, the agent calls `generate_async` once. It propagates model errors without retrying and raises `RuntimeError` if this text-only request returns a `ToolCall`.
 
 The mock replies immediately. To see another task make progress while a reply is pending, run the [test that pauses the model with asyncio events](tests/test_async_agent.py).
 
 ```bash
 uv run --locked pytest -q tests/test_async_agent.py::test_other_task_can_progress_while_model_waits
+```
+
+### Run an async tool loop offline
+
+Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model supplies the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Checking one payment cannot establish whether a second charge occurred.
+
+```bash
+uv run --offline --locked python - <<'PY'
+import asyncio
+from collections.abc import Mapping, Sequence
+
+from agent_runtime import AsyncAgent
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.models import MockModel
+
+
+class PaymentModel(MockModel):
+    async def generate_with_tools_async(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
+        if "lookup_payment" not in tools:
+            return await self.generate_async(messages)
+
+        self.requests.append(tuple(messages))
+        last = messages[-1]
+        if isinstance(last, ToolResult) and last.call_id == "call_1":
+            return Message(Role.ASSISTANT, f"Payment pay_123 is {last.result}.")
+        return ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+
+
+async def main() -> None:
+    model = PaymentModel("Payment lookup is unavailable.")
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return {"pay_123": "paid"}[payment_id]
+
+    result = await agent.run("I was charged twice.", max_tool_calls=1)
+    print(result.output)  # Payment pay_123 is paid.
+    print(len(model.requests), calls)  # 2 ['pay_123']
+    print(result.messages[2])  # ToolResult(call_id='call_1', result='paid')
+
+
+asyncio.run(main())
+PY
+```
+
+`PaymentModel` inherits `generate_async` from `MockModel` and adds `generate_with_tools_async` to implement `agent_runtime.models.AsyncToolAwareModel`. With tools registered, the runner sends the model their names and input schemas. It validates each requested call, awaits the tool, and appends the call and its result with the same ID before asking the model again.
+
+- Register an `async def` coroutine function with `@agent.tool`. Registration rejects regular functions, generators and async generators with `TypeError`. Use nonblocking I/O inside the coroutine so other tasks can run while it waits.
+- For a direct lookup, replace the run and print lines in `main()` with `print(await agent.execute_tool("lookup_payment", {"payment_id": "pay_123"}))`. This prints `paid` without calling the model. Both agents use the same [input schemas and strict argument validation](#register-validate-and-execute-tools).
+- Tools run one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises `RuntimeError` before a second lookup starts.
+- Tool failures and cancellation propagate to the caller. The runner stops without retrying or making another model request. Cancellation cannot undo a side effect that already occurred.
+
+The [async loop tests](tests/test_async_tool_loop.py) use `asyncio.Event` to pause the lookup, check that another task can run, and verify cancellation.
+
+```bash
+uv run --offline --locked pytest -q tests/test_async_tool_loop.py -W error
 ```
 
 ### Await a text reply from OpenAI
@@ -401,7 +465,7 @@ Validation returns a new dictionary and leaves the caller's input unchanged. Onl
 
 Tools can use positional-or-keyword and keyword-only parameters annotated with `int`, `float`, `str`, or `bool`. An unknown tool raises `KeyError`. Unsupported signatures, missing required arguments, and unexpected names raise `TypeError`. A value that fails validation raises `ValueError` naming the argument.
 
-`execute_tool()` rejects coroutine functions, generator functions, and async generator functions with `TypeError`. Invalid inputs fail before the tool runs. For a valid call, the agent invokes the function once and returns its Python result unchanged. If the function raises, the original exception propagates without a retry. The tool may already have performed a side effect before it raised.
+`Agent.execute_tool()` rejects coroutine functions, generator functions, and async generator functions with `TypeError`. For coroutine functions, [register the tool on an `AsyncAgent` and await `agent.execute_tool(...)`](#run-an-async-tool-loop-offline). Invalid inputs fail before the tool runs. For a valid call, the agent invokes the function once and returns its Python result unchanged. If the function raises, the original exception propagates without a retry. The tool may already have performed a side effect before it raised.
 
 ### Build distributions
 
