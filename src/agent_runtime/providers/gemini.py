@@ -53,82 +53,7 @@ class GeminiModel:
         *,
         tools: Mapping[str, dict[str, object]],
     ) -> Message | ToolCall:
-        steps: list[dict[str, object]] = []
-        payload: dict[str, object] = {
-            "model": self._model_name,
-            "input": steps,
-            "store": False,
-        }
-
-        history = iter(messages)
-        for index, message in enumerate(history):
-            if isinstance(message, ToolResult):
-                raise ValueError("Unexpected tool result without a call")
-
-            if isinstance(message, ToolCall):
-                result = next(history, None)
-                if (
-                    not isinstance(result, ToolResult)
-                    or result.call_id != message.call_id
-                ):
-                    raise ValueError("Expected a matching tool result")
-
-                if isinstance(message, _GeminiToolCall):
-                    steps.extend(message.thought_steps)
-                steps.append(
-                    {
-                        "type": "function_call",
-                        "id": message.call_id,
-                        "name": message.name,
-                        "arguments": message.arguments,
-                    }
-                )
-                value = result.result
-                output = (
-                    value
-                    if isinstance(value, str)
-                    else json.dumps(value, allow_nan=False)
-                )
-                steps.append(
-                    {
-                        "type": "function_result",
-                        "name": message.name,
-                        "call_id": message.call_id,
-                        "result": output,
-                    }
-                )
-                continue
-
-            if isinstance(message, _GeminiMessage):
-                steps.extend(message.steps)
-                continue
-
-            if message.role is Role.SYSTEM:
-                if index != 0:
-                    raise ValueError("Gemini supports only one leading system message")
-                payload["system_instruction"] = message.content
-                continue
-
-            if message.role is Role.USER:
-                step_type = "user_input"
-            elif message.role is Role.ASSISTANT:
-                step_type = "model_output"
-            else:
-                raise ValueError(f"Unsupported message role: {message.role!r}")
-
-            steps.append(
-                {
-                    "type": step_type,
-                    "content": [{"type": "text", "text": message.content}],
-                }
-            )
-
-        if tools:
-            payload["tools"] = [
-                {"type": "function", "name": name, "parameters": schema}
-                for name, schema in tools.items()
-            ]
-
+        payload = _build_payload(self._model_name, messages, tools=tools)
         response = self._client.post(
             "https://generativelanguage.googleapis.com/v1/interactions",
             headers={"x-goog-api-key": self._api_key},
@@ -136,6 +61,86 @@ class GeminiModel:
             follow_redirects=False,
         )
         return _read_response(response, tools=tools)
+
+
+def _build_payload(
+    model_name: str,
+    messages: Sequence[ConversationItem],
+    *,
+    tools: Mapping[str, dict[str, object]],
+) -> dict[str, object]:
+    steps: list[dict[str, object]] = []
+    payload: dict[str, object] = {
+        "model": model_name,
+        "input": steps,
+        "store": False,
+    }
+
+    history = iter(messages)
+    for index, message in enumerate(history):
+        if isinstance(message, ToolResult):
+            raise ValueError("Unexpected tool result without a call")
+
+        if isinstance(message, ToolCall):
+            result = next(history, None)
+            if not isinstance(result, ToolResult) or result.call_id != message.call_id:
+                raise ValueError("Expected a matching tool result")
+
+            if isinstance(message, _GeminiToolCall):
+                steps.extend(message.thought_steps)
+            steps.append(
+                {
+                    "type": "function_call",
+                    "id": message.call_id,
+                    "name": message.name,
+                    "arguments": message.arguments,
+                }
+            )
+            value = result.result
+            output = (
+                value if isinstance(value, str) else json.dumps(value, allow_nan=False)
+            )
+            steps.append(
+                {
+                    "type": "function_result",
+                    "name": message.name,
+                    "call_id": message.call_id,
+                    "result": output,
+                }
+            )
+            continue
+
+        if isinstance(message, _GeminiMessage):
+            steps.extend(message.steps)
+            continue
+
+        if message.role is Role.SYSTEM:
+            if index != 0:
+                raise ValueError("Gemini supports only one leading system message")
+            payload["system_instruction"] = message.content
+            continue
+
+        if message.role is Role.USER:
+            step_type = "user_input"
+        elif message.role is Role.ASSISTANT:
+            step_type = "model_output"
+        else:
+            raise ValueError(f"Unsupported message role: {message.role!r}")
+
+        steps.append(
+            {
+                "type": step_type,
+                "content": [{"type": "text", "text": message.content}],
+            }
+        )
+
+    if tools:
+        payload["tools"] = [
+            {"type": "function", "name": name, "parameters": schema}
+            for name, schema in tools.items()
+        ]
+
+    return payload
 
 
 def _read_response(
