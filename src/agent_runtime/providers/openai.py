@@ -67,7 +67,17 @@ class AsyncOpenAIModel:
         self._client = client
 
     async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
-        payload = _build_payload(self._model_name, messages, tools={})
+        reply = await self.generate_with_tools_async(messages, tools={})
+        assert isinstance(reply, Message)
+        return reply
+
+    async def generate_with_tools_async(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
+        payload = _build_payload(self._model_name, messages, tools=tools)
 
         response = await self._client.post(
             "https://api.openai.com/v1/responses",
@@ -75,9 +85,7 @@ class AsyncOpenAIModel:
             json=payload,
             follow_redirects=False,
         )
-        reply = _read_response(response, tools={})
-        assert isinstance(reply, Message)
-        return reply
+        return _read_response(response, tools=tools)
 
 
 def _build_payload(

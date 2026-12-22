@@ -552,3 +552,47 @@ def test_shared_model_keeps_text_and_tools_separate() -> None:
         "input": [{"role": "user", "content": "Hello"}],
         "store": False,
     }
+
+
+def test_async_openai_payment_lookup() -> None:
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+    call = {
+        "type": "function_call",
+        "name": "lookup_payment",
+        "call_id": "call_42",
+        "arguments": '{"payment_id": "pay_123"}',
+    }
+    answer = _assistant_output({"type": "output_text", "text": "Payment is paid."})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        item = call if len(requests) == 1 else answer
+        return httpx.Response(200, json={"status": "completed", "output": [item]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                calls.append(payment_id)
+                return "paid"
+
+            result = await agent.run("Is pay_123 paid?", max_tool_calls=1)
+            assert result.output == "Payment is paid."
+
+    asyncio.run(scenario())
+
+    assert calls == ["pay_123"]
+    assert len(requests) == 2
+    first, second = [json.loads(request.content) for request in requests]
+    assert first["tools"][0]["name"] == "lookup_payment"
+    assert first["tools"][0]["parameters"]["required"] == ["payment_id"]
+    assert first["parallel_tool_calls"] is False
+    assert second["input"] == [
+        {"role": "user", "content": "Is pay_123 paid?"},
+        call,
+        {"type": "function_call_output", "call_id": "call_42", "output": "paid"},
+    ]
