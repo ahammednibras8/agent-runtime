@@ -49,3 +49,15 @@ class ToolAwareModel(Model, Protocol):
         *,
         tools: Mapping[str, dict[str, object]],
     ) -> Message | ToolCall: ...
+
+
+@runtime_checkable
+class AsyncToolAwareModel(AsyncModel, Protocol):
+    """Accept tool names and input schemas for one async model request."""
+
+    async def generate_with_tools_async(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall: ...

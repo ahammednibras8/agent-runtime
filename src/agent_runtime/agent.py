@@ -11,7 +11,7 @@ from agent_runtime.messages import (
     ToolCall,
     ToolResult,
 )
-from agent_runtime.models import AsyncModel, Model, ToolAwareModel
+from agent_runtime.models import AsyncModel, AsyncToolAwareModel, Model, ToolAwareModel
 from agent_runtime.providers._json import decode_json
 
 
@@ -202,7 +202,7 @@ class Agent(_ToolRegistry):
 
 
 class AsyncAgent(_ToolRegistry):
-    """Run one asynchronous model turn without executing tools."""
+    """Run an asynchronous model with bounded, sequential tool execution."""
 
     def __init__(self, model: AsyncModel, *, system_prompt: str | None = None) -> None:
         self._model = model
@@ -230,12 +230,32 @@ class AsyncAgent(_ToolRegistry):
         prompt: str,
         *,
         message_history: Sequence[ConversationItem] | None = None,
+        max_tool_calls: int = 10,
     ) -> RunResult:
-        """Await one text reply and return the full transcript."""
+        """Await a final reply, executing at most max_tool_calls tools in order."""
+        if type(max_tool_calls) is not int or max_tool_calls < 0:
+            raise ValueError("max_tool_calls must be a non-negative integer")
+
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
-        response = await self._model.generate_async(inputs)
+        model = self._model
 
-        if isinstance(response, ToolCall):
-            raise RuntimeError("AsyncAgent does not support tool calls")
+        if not self._tools or not isinstance(model, AsyncToolAwareModel):
+            response = await model.generate_async(inputs)
+            if isinstance(response, ToolCall):
+                raise RuntimeError("This model request does not support tool calls")
+            return _finish_run(inputs, response)
 
-        return _finish_run(inputs, response)
+        tool_calls = 0
+        while True:
+            tools = {name: self.tool_schema(name) for name in self._tools}
+            response = await model.generate_with_tools_async(inputs, tools=tools)
+            if isinstance(response, Message):
+                return _finish_run(inputs, response)
+
+            if tool_calls >= max_tool_calls:
+                raise RuntimeError("Maximum tool calls exceeded")
+
+            result = await self.execute_tool(response.name, response.arguments)
+            tool_calls += 1
+            tool_result = ToolResult(call_id=response.call_id, result=result)
+            inputs = inputs + (response, tool_result)
