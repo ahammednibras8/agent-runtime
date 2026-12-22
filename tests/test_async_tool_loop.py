@@ -1,6 +1,8 @@
 import asyncio
 from collections.abc import Mapping, Sequence
 
+import pytest
+
 from agent_runtime import AsyncAgent
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 
@@ -76,3 +78,25 @@ def test_other_task_can_progress_while_payment_lookup_waits() -> None:
         assert result.output == reply.content
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2])
+def test_async_run_blocks_lookups_beyond_limit(limit: int) -> None:
+    model = ScriptedModel(
+        ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"}),
+        ToolCall("call_2", "lookup_payment", {"payment_id": "pay_123"}),
+        ToolCall("call_3", "lookup_payment", {"payment_id": "pay_123"}),
+    )
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return "paid"
+
+    with pytest.raises(RuntimeError, match="Maximum tool calls exceeded"):
+        asyncio.run(agent.run("I was charged twice.", max_tool_calls=limit))
+
+    assert calls == ["pay_123"] * limit
+    assert len(model.requests) == limit + 1
