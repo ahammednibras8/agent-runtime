@@ -215,6 +215,16 @@ class AsyncAgent(_ToolRegistry):
             raise TypeError("AsyncAgent tools must be coroutine functions")
         return super().tool(func)
 
+    async def execute_tool(self, name: str, arguments: dict[str, object]) -> object:
+        """Validate arguments and await a registered tool once."""
+        validated = self.validate_tool_args(name, arguments)
+        func = self._tools[name]
+
+        if not inspect.iscoroutinefunction(func):
+            raise TypeError(f"Tool {name!r} must be a coroutine function")
+
+        return await func(**validated)
+
     async def run(
         self,
         prompt: str,
