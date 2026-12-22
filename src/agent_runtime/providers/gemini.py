@@ -135,17 +135,25 @@ class GeminiModel:
             json=payload,
             follow_redirects=False,
         )
-        response.raise_for_status()
+        return _read_response(response, tools=tools)
 
-        try:
-            body = decode_json(response.content)
-        except ValueError as exc:
-            raise ValueError("Gemini response contains invalid JSON") from exc
 
-        reply = _parse_response(body)
-        if isinstance(reply, ToolCall) and reply.name not in tools:
-            raise ValueError(f"Gemini requested an unadvertised tool: {reply.name!r}")
-        return reply
+def _read_response(
+    response: httpx.Response,
+    *,
+    tools: Mapping[str, dict[str, object]],
+) -> Message | ToolCall:
+    response.raise_for_status()
+
+    try:
+        body = decode_json(response.content)
+    except ValueError as exc:
+        raise ValueError("Gemini response contains invalid JSON") from exc
+
+    reply = _parse_response(body)
+    if isinstance(reply, ToolCall) and reply.name not in tools:
+        raise ValueError(f"Gemini requested an unadvertised tool: {reply.name!r}")
+    return reply
 
 
 def _require_object(value: object, field: str) -> dict[str, object]:
