@@ -312,6 +312,45 @@ def test_async_gemini_replays_signed_history_without_rerunning_tool() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments", "error"),
+    [
+        ("refund_payment", {"payment_id": "pay_123"}, "unadvertised tool"),
+        ("lookup_payment", {"payment_id": 123}, "Invalid argument 'payment_id'"),
+    ],
+    ids=["unadvertised-tool", "wrong-payment-id-type"],
+)
+def test_async_gemini_rejects_invalid_call(
+    name: str, arguments: dict[str, object], error: str
+) -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        call = {
+            "type": "function_call",
+            "id": "call_42",
+            "name": name,
+            "arguments": arguments,
+        }
+        return httpx.Response(200, json={"status": "requires_action", "steps": [call]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                pytest.fail("Invalid request reached lookup_payment")
+
+            with pytest.raises(ValueError, match=error):
+                await agent.run("Is payment pay_123 paid?", max_tool_calls=1)
+
+    asyncio.run(scenario())
+    assert len(requests) == 1
+
+
 def test_agent_sends_previous_turn_in_second_request() -> None:
     requests: list[httpx.Request] = []
 
