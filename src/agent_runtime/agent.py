@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -246,18 +247,27 @@ class AsyncAgent(_ToolRegistry):
         *,
         message_history: Sequence[ConversationItem] | None = None,
         max_tool_calls: int = 10,
+        timeout: float | None = None,
     ) -> RunResult:
-        """Await a final reply, executing at most max_tool_calls tools in order."""
+        """Share one timeout in seconds across queueing, model requests and tools."""
         if type(max_tool_calls) is not int or max_tool_calls < 0:
             raise ValueError("max_tool_calls must be a non-negative integer")
 
+        if timeout is not None and (
+            type(timeout) not in (int, float)
+            or timeout <= 0
+            or not math.isfinite(timeout)
+        ):
+            raise ValueError("timeout must be a positive finite number or None")
+
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
 
-        if self._semaphore is None:
-            return await self._run(inputs, max_tool_calls)
+        async with asyncio.timeout(timeout):
+            if self._semaphore is None:
+                return await self._run(inputs, max_tool_calls)
 
-        async with self._semaphore:
-            return await self._run(inputs, max_tool_calls)
+            async with self._semaphore:
+                return await self._run(inputs, max_tool_calls)
 
     async def _run(
         self,
