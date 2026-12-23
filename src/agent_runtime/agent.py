@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -204,9 +205,23 @@ class Agent(_ToolRegistry):
 class AsyncAgent(_ToolRegistry):
     """Run an asynchronous model with bounded, sequential tool execution."""
 
-    def __init__(self, model: AsyncModel, *, system_prompt: str | None = None) -> None:
+    def __init__(
+        self,
+        model: AsyncModel,
+        *,
+        system_prompt: str | None = None,
+        max_concurrency: int | None = None,
+    ) -> None:
+        if max_concurrency is not None and (
+            type(max_concurrency) is not int or max_concurrency < 1
+        ):
+            raise ValueError("max_concurrency must be a positive integer or None")
+
         self._model = model
         self._system_prompt = system_prompt
+        self._semaphore = (
+            asyncio.Semaphore(max_concurrency) if max_concurrency is not None else None
+        )
         super().__init__()
 
     def tool[F: Callable[..., object]](self, func: F) -> F:
@@ -237,6 +252,18 @@ class AsyncAgent(_ToolRegistry):
             raise ValueError("max_tool_calls must be a non-negative integer")
 
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
+
+        if self._semaphore is None:
+            return await self._run(inputs, max_tool_calls)
+
+        async with self._semaphore:
+            return await self._run(inputs, max_tool_calls)
+
+    async def _run(
+        self,
+        inputs: tuple[ConversationItem, ...],
+        max_tool_calls: int,
+    ) -> RunResult:
         model = self._model
 
         if not self._tools or not isinstance(model, AsyncToolAwareModel):
