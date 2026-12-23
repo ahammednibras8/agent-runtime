@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline) or [run an async tool loop](#run-an-async-tool-loop-offline) with a custom model. Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs) and [run an async tool loop](#run-an-async-tool-loop-offline). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -243,6 +243,54 @@ The mock replies immediately. To see another task make progress while a reply is
 uv run --locked pytest -q tests/test_async_agent.py::test_other_task_can_progress_while_model_waits
 ```
 
+### Limit concurrent runs
+
+Use one shared `AsyncAgent` to process several support tickets at once. With `max_concurrency=2`, two tickets can reach the model while the third waits for a slot. A waiting run makes no model requests and executes no tools.
+
+Run this example offline from a [development checkout](#set-up-a-development-checkout). The local model pauses until you release the first two requests, so you can see how many tickets have started.
+
+```bash
+uv run --offline --locked python - <<'PY'
+import asyncio
+from collections.abc import Sequence
+
+from agent_runtime import AsyncAgent
+from agent_runtime.messages import ConversationItem, Message, Role
+
+
+async def main() -> None:
+    tickets = ["Double charge", "Password reset", "Missing invoice"]
+    started: list[str] = []
+    two_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class TicketModel:
+        async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+            ticket = messages[-1]
+            assert isinstance(ticket, Message)
+            started.append(ticket.content)
+            if len(started) == 2:
+                two_started.set()
+            await release.wait()
+            return Message(Role.ASSISTANT, f"Handled: {ticket.content}")
+
+    agent = AsyncAgent(TicketModel(), max_concurrency=2)
+    pending = asyncio.gather(*(agent.run(ticket) for ticket in tickets))
+    await two_started.wait()
+    print("Started before release:", len(started))  # 2
+    release.set()
+    results = await pending
+    print("Completed:", len(results))  # 3
+
+
+asyncio.run(main())
+PY
+```
+
+- **Scope.** The limit applies to one agent instance within one event loop. Separate agents have independent slots, even when they share a model. Omit `max_concurrency` or pass `None` for unlimited runs. Otherwise, pass a positive integer by keyword. Zero, negative numbers, booleans and other types raise `ValueError` at construction.
+- **Slot lifetime.** A run keeps its slot through model requests, awaited tools and follow-up requests. Completion, failure or cancellation releases the slot. Cancelling a waiting run leaves capacity unchanged. Each run takes a shallow snapshot of its history before waiting and has its own `max_tool_calls` budget.
+- **Request rate.** A single run can make several model requests. As soon as a slot opens, another run can start. The limit sets no cap on requests per minute or on the number of tickets waiting.
+
 ### Run an async tool loop offline
 
 Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model supplies the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Checking one payment cannot establish whether a second charge occurred.
@@ -298,7 +346,7 @@ PY
 
 - Register an `async def` coroutine function with `@agent.tool`. Registration rejects regular functions, generators and async generators with `TypeError`. Use nonblocking I/O inside the coroutine so other tasks can run while it waits.
 - For a direct lookup, replace the run and print lines in `main()` with `print(await agent.execute_tool("lookup_payment", {"payment_id": "pay_123"}))`. This prints `paid` without calling the model. Both agents use the same [input schemas and strict argument validation](#register-validate-and-execute-tools).
-- Tools run one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises `RuntimeError` before a second lookup starts.
+- Within each run, tools execute one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises `RuntimeError` before a second lookup starts.
 - Tool failures and cancellation propagate to the caller. The runner stops without retrying or making another model request. Cancellation cannot undo a side effect that already occurred.
 
 The [async loop tests](tests/test_async_tool_loop.py) use `asyncio.Event` to pause the lookup, check that another task can run, and verify cancellation.
