@@ -1,6 +1,6 @@
 import asyncio
 import inspect
-import math
+import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -254,11 +254,11 @@ class AsyncAgent(_ToolRegistry):
             raise ValueError("max_tool_calls must be a non-negative integer")
 
         if timeout is not None and (
-            type(timeout) not in (int, float)
-            or timeout <= 0
-            or not math.isfinite(timeout)
+            type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max
         ):
-            raise ValueError("timeout must be a positive finite number or None")
+            raise ValueError(
+                "timeout must be a positive number up to sys.float_info.max or None"
+            )
 
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
 

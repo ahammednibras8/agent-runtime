@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from collections.abc import Sequence
 from unittest.mock import patch
 
@@ -340,7 +341,19 @@ def test_blocked_model_times_out_without_retrying(limit: int | None) -> None:
 
 @pytest.mark.parametrize(
     "timeout",
-    [0, -1, -0.5, True, False, "30", float("inf"), float("-inf"), float("nan")],
+    [
+        0,
+        -1,
+        -0.5,
+        True,
+        False,
+        "30",
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        pytest.param(int(sys.float_info.max) + 1, id="above-float-max"),
+        pytest.param(10**400, id="oversized-integer"),
+    ],
 )
 def test_async_run_rejects_invalid_timeout(timeout: object) -> None:
     model = MockModel("Paid")
@@ -350,3 +363,14 @@ def test_async_run_rejects_invalid_timeout(timeout: object) -> None:
         asyncio.run(agent.run("Paid?", timeout=timeout))  # pyright: ignore[reportArgumentType]
 
     assert model.requests == []
+
+
+def test_async_run_accepts_largest_finite_timeout() -> None:
+    model = MockModel("Paid")
+    agent = AsyncAgent(model)
+    user = Message(Role.USER, "Is payment pay_123 paid?")
+
+    result = asyncio.run(agent.run(user.content, timeout=sys.float_info.max))
+
+    assert result.output == "Paid"
+    assert model.requests == [(user,)]
