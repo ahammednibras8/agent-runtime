@@ -235,3 +235,46 @@ def test_cancelling_waiting_and_active_runs_preserves_capacity() -> None:
         assert requests == ["Double charge", "Missing invoice", "Refund status"]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("mode", ["default", "explicit_none", "separate_agents"])
+def test_three_tickets_can_start_together(mode: str) -> None:
+    async def scenario() -> None:
+        tickets = ["Double charge", "Password reset", "Missing invoice"]
+        requests: list[str] = []
+        all_started = asyncio.Event()
+        release = asyncio.Event()
+
+        class PausedModel:
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                ticket = messages[-1]
+                assert isinstance(ticket, Message)
+                requests.append(ticket.content)
+                if len(requests) == len(tickets):
+                    all_started.set()
+                await release.wait()
+                return Message(Role.ASSISTANT, ticket.content)
+
+        model = PausedModel()
+        if mode == "separate_agents":
+            agents = [AsyncAgent(model, max_concurrency=1) for _ in tickets]
+        elif mode == "explicit_none":
+            agents = [AsyncAgent(model, max_concurrency=None)] * len(tickets)
+        else:
+            agents = [AsyncAgent(model)] * len(tickets)
+
+        tasks = [
+            asyncio.create_task(agent.run(ticket))
+            for agent, ticket in zip(agents, tickets, strict=True)
+        ]
+        await all_started.wait()
+        assert sorted(requests) == sorted(tickets)
+        assert all(not task.done() for task in tasks)
+
+        release.set()
+        results = await asyncio.gather(*tasks)
+        assert [result.output for result in results] == tickets
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
