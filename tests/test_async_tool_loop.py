@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Mapping, Sequence
+from unittest.mock import patch
 
 import pytest
 
@@ -279,3 +280,90 @@ def test_queued_run_proceeds_after_failure(fail_at: str) -> None:
         assert calls == ([] if fail_at == "model" else ["pay_123"])
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_run_timeout_cancels_payment_lookup_and_releases_slot() -> None:
+    async def scenario() -> None:
+        user = Message(Role.USER, "Is payment pay_123 paid?")
+        next_user = Message(Role.USER, "Missing invoice")
+        call = ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+        model = ScriptedModel(call, Message(Role.ASSISTANT, "Invoice found"))
+        agent = AsyncAgent(model, max_concurrency=1)
+        calls: list[str] = []
+        cancelled = asyncio.Event()
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            pytest.fail("The lookup should have been cancelled")
+
+        with pytest.raises(TimeoutError):
+            await agent.run(user.content, timeout=0.05)
+
+        assert cancelled.is_set()
+        assert calls == ["pay_123"]
+        assert model.requests == [(user,)]
+
+        result = await agent.run(next_user.content, timeout=1)
+        assert result.output == "Invoice found"
+        assert model.requests == [(user,), (next_user,)]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("budget", [30, 40])
+def test_model_and_payment_lookup_share_one_deadline(budget: int) -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        elapsed = 0
+
+        async def spend_12_seconds() -> None:
+            nonlocal elapsed
+            ready = asyncio.Event()
+            loop.call_later(12, ready.set)
+            elapsed += 12
+            await ready.wait()
+
+        class TimedModel(ScriptedModel):
+            async def generate_with_tools_async(
+                self,
+                messages: Sequence[ConversationItem],
+                *,
+                tools: Mapping[str, dict[str, object]],
+            ) -> Message | ToolCall:
+                reply = await super().generate_with_tools_async(messages, tools=tools)
+                await spend_12_seconds()
+                return reply
+
+        user = Message(Role.USER, "Is payment pay_123 paid?")
+        call = ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+        reply = Message(Role.ASSISTANT, "Payment pay_123 is paid.")
+        model = TimedModel(call, reply)
+        agent = AsyncAgent(model)
+        calls: list[str] = []
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            await spend_12_seconds()
+            return "paid"
+
+        with patch.object(loop, "time", lambda: real_time() + elapsed):
+            if budget == 30:
+                with pytest.raises(TimeoutError):
+                    await agent.run(user.content, timeout=budget)
+            else:
+                result = await agent.run(user.content, timeout=budget)
+                assert result.output == reply.content
+
+        assert elapsed == 36
+        assert calls == ["pay_123"]
+        assert model.requests == [(user,), (user, call, ToolResult("call_1", "paid"))]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=60))
