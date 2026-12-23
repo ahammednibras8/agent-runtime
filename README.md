@@ -359,7 +359,7 @@ uv run --offline --locked pytest -q tests/test_async_tool_loop.py -W error
 
 In the [offline payment example](#run-an-async-tool-loop-offline), `timeout=30` gives the ticket 30 seconds in total. If it waits 8 seconds for a [concurrency slot](#limit-concurrent-runs), spends 5 seconds on the first model request and 10 seconds on the lookup, the follow-up request has 7 seconds left.
 
-Pass `timeout` by keyword as a positive, finite number of seconds (`int` or `float`). Omit it or pass `None` for no run deadline. Invalid values, including booleans, raise `ValueError` before the run queues or calls the model.
+Pass `timeout` by keyword in seconds as an `int` or `float` greater than zero and at most `sys.float_info.max` (Python's largest finite float). Omit it or pass `None` for no run deadline. Invalid values, including booleans and integers above this limit, raise `ValueError` before the run queues or calls the model.
 
 - **One local deadline.** `AsyncAgent.run()` starts one [`asyncio.timeout()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout) before waiting for a slot. It covers every model request and awaited tool, even with unlimited concurrency. A ticket that expires in the queue never calls the model or a tool. An active run releases its slot during cleanup.
 - **Cooperative cancellation.** When the deadline expires, Python cancels the task and the caller receives `TimeoutError` after cleanup. Blocking code can delay cancellation. If a tool catches `asyncio.CancelledError` to clean up, it should re-raise it. Explicit cancellation by the caller still raises `asyncio.CancelledError`.
