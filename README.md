@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs) and [run an async tool loop](#run-an-async-tool-loop-offline). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -293,7 +293,7 @@ PY
 
 ### Run an async tool loop offline
 
-Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model supplies the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Checking one payment cannot establish whether a second charge occurred.
+Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model requests a lookup for the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup.
 
 ```bash
 uv run --offline --locked python - <<'PY'
@@ -332,7 +332,7 @@ async def main() -> None:
         calls.append(payment_id)
         return {"pay_123": "paid"}[payment_id]
 
-    result = await agent.run("I was charged twice.", max_tool_calls=1)
+    result = await agent.run("Is payment pay_123 paid?", max_tool_calls=1, timeout=30)
     print(result.output)  # Payment pay_123 is paid.
     print(len(model.requests), calls)  # 2 ['pay_123']
     print(result.messages[2])  # ToolResult(call_id='call_1', result='paid')
@@ -353,6 +353,23 @@ The [async loop tests](tests/test_async_tool_loop.py) use `asyncio.Event` to pau
 
 ```bash
 uv run --offline --locked pytest -q tests/test_async_tool_loop.py -W error
+```
+
+### Set a deadline for an entire run
+
+In the [offline payment example](#run-an-async-tool-loop-offline), `timeout=30` gives the ticket 30 seconds in total. If it waits 8 seconds for a [concurrency slot](#limit-concurrent-runs), spends 5 seconds on the first model request and 10 seconds on the lookup, the follow-up request has 7 seconds left.
+
+Pass `timeout` by keyword as a positive, finite number of seconds (`int` or `float`). Omit it or pass `None` for no run deadline. Invalid values, including booleans, raise `ValueError` before the run queues or calls the model.
+
+- **One local deadline.** `AsyncAgent.run()` starts one [`asyncio.timeout()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout) before waiting for a slot. It covers every model request and awaited tool, even with unlimited concurrency. A ticket that expires in the queue never calls the model or a tool. An active run releases its slot during cleanup.
+- **Cooperative cancellation.** When the deadline expires, Python cancels the task and the caller receives `TimeoutError` after cleanup. Blocking code can delay cancellation. If a tool catches `asyncio.CancelledError` to clean up, it should re-raise it. Explicit cancellation by the caller still raises `asyncio.CancelledError`.
+- **Network timeouts.** [HTTPX timeouts](https://www.python-httpx.org/advanced/timeouts/) separately limit operations such as connecting or waiting for the next chunk of data. If an HTTP request or tool fails first, its original error propagates. The SDK does not send the run deadline to remote services.
+- **Side effects.** The runner does not retry. A remote service may already have processed a payment even if the run timed out waiting for confirmation. Check the payment status before retrying.
+
+Run the queue, model and tool timeout tests offline. The shared deadline test simulates 36 seconds of work and checks that a 30-second budget expires while a 40-second budget succeeds.
+
+```bash
+uv run --offline --locked pytest -q tests/test_async_agent.py tests/test_async_tool_loop.py -k "timeout or times_out or deadline"
 ```
 
 ### Await a text reply from OpenAI
