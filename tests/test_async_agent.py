@@ -278,3 +278,75 @@ def test_three_tickets_can_start_together(mode: str) -> None:
         assert [result.output for result in results] == tickets
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+class BlockingModel:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.requests: list[str] = []
+
+    async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+        ticket = messages[-1]
+        assert isinstance(ticket, Message)
+        self.requests.append(ticket.content)
+        self.started.set()
+        await self.release.wait()
+        return Message(Role.ASSISTANT, "Done")
+
+
+def test_queued_timeout_preserves_capacity() -> None:
+    async def scenario() -> None:
+        model = BlockingModel()
+        agent = AsyncAgent(model, max_concurrency=1)
+        first = asyncio.create_task(agent.run("Double charge"))
+        await model.started.wait()
+
+        try:
+            for payment_id in ("pay_123", "pay_456"):
+                with pytest.raises(TimeoutError):
+                    await agent.run(f"Is payment {payment_id} paid?", timeout=0.05)
+                assert model.requests == ["Double charge"]
+                assert not first.done()
+        finally:
+            model.release.set()
+            await first
+
+        result = await agent.run("Missing invoice")
+        assert result.output == "Done"
+        assert model.requests == ["Double charge", "Missing invoice"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_blocked_model_times_out_without_retrying(limit: int | None) -> None:
+    async def scenario() -> None:
+        model = BlockingModel()
+        agent = AsyncAgent(model, max_concurrency=limit)
+        prompt = "Is payment pay_123 paid?"
+
+        with pytest.raises(TimeoutError):
+            await agent.run(prompt, timeout=0.05)
+
+        assert model.requests == [prompt]
+        model.release.set()
+        result = await agent.run("Missing invoice", timeout=1)
+        assert result.output == "Done"
+        assert model.requests == [prompt, "Missing invoice"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [0, -1, -0.5, True, False, "30", float("inf"), float("-inf"), float("nan")],
+)
+def test_async_run_rejects_invalid_timeout(timeout: object) -> None:
+    model = MockModel("Paid")
+    agent = AsyncAgent(model)
+
+    with pytest.raises(ValueError, match="timeout"):
+        asyncio.run(agent.run("Paid?", timeout=timeout))  # pyright: ignore[reportArgumentType]
+
+    assert model.requests == []
