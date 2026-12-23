@@ -156,3 +156,66 @@ def test_cancelling_run_stops_payment_lookup_without_retrying() -> None:
         assert model.requests == [(user,)]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("pause_at", ["tool", "follow_up"])
+def test_run_holds_slot_until_final_reply(pause_at: str) -> None:
+    async def scenario() -> None:
+        paused = asyncio.Event()
+        release = asyncio.Event()
+        submitted = asyncio.Event()
+        calls: list[str] = []
+
+        class PausedModel(ScriptedModel):
+            async def generate_with_tools_async(
+                self,
+                messages: Sequence[ConversationItem],
+                *,
+                tools: Mapping[str, dict[str, object]],
+            ) -> Message | ToolCall:
+                reply = await super().generate_with_tools_async(messages, tools=tools)
+                if pause_at == "follow_up" and len(self.requests) == 2:
+                    paused.set()
+                    await release.wait()
+                return reply
+
+        first = Message(Role.USER, "Double charge")
+        second = Message(Role.USER, "Missing invoice")
+        call_a = ToolCall("a", "lookup_payment", {"payment_id": "pay_123"})
+        call_b = ToolCall("b", "lookup_payment", {"payment_id": "pay_456"})
+        reply = Message(Role.ASSISTANT, "Paid")
+        model = PausedModel(call_a, reply, call_b, reply)
+        agent = AsyncAgent(model, max_concurrency=1)
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            if pause_at == "tool" and payment_id == "pay_123":
+                paused.set()
+                await release.wait()
+            return "paid"
+
+        async def submit_second() -> None:
+            submitted.set()
+            await agent.run(second.content, max_tool_calls=1)
+
+        active = asyncio.create_task(agent.run(first.content, max_tool_calls=1))
+        await paused.wait()
+        waiting = asyncio.create_task(submit_second())
+        await submitted.wait()
+
+        assert len(model.requests) == (1 if pause_at == "tool" else 2)
+        assert calls == ["pay_123"]
+        assert not waiting.done()
+
+        release.set()
+        await asyncio.gather(active, waiting)
+        assert calls == ["pay_123", "pay_456"]
+        assert model.requests == [
+            (first,),
+            (first, call_a, ToolResult("a", "paid")),
+            (second,),
+            (second, call_b, ToolResult("b", "paid")),
+        ]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
