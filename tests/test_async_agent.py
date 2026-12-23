@@ -175,3 +175,63 @@ def test_async_run_limits_active_tickets_and_preserves_queued_history() -> None:
         assert len(requests) == 3
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_cancelling_waiting_and_active_runs_preserves_capacity() -> None:
+    async def scenario() -> None:
+        requests: list[str] = []
+        first_started = asyncio.Event()
+        next_started = asyncio.Event()
+        release = asyncio.Event()
+
+        class PausedModel:
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                ticket = messages[-1]
+                assert isinstance(ticket, Message)
+                requests.append(ticket.content)
+                if ticket.content == "Double charge":
+                    first_started.set()
+                elif ticket.content == "Missing invoice":
+                    next_started.set()
+                await release.wait()
+                return Message(Role.ASSISTANT, "Done")
+
+        agent = AsyncAgent(PausedModel(), max_concurrency=1)
+
+        async def enqueue(prompt: str) -> asyncio.Task[RunResult]:
+            submitted = asyncio.Event()
+
+            async def submit() -> RunResult:
+                submitted.set()
+                return await agent.run(prompt)
+
+            task = asyncio.create_task(submit())
+            await submitted.wait()
+            return task
+
+        active = asyncio.create_task(agent.run("Double charge"))
+        await first_started.wait()
+
+        waiting = await enqueue("Password reset")
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        replacement = await enqueue("Missing invoice")
+        assert requests == ["Double charge"]
+
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+
+        await next_started.wait()
+        last = await enqueue("Refund status")
+        assert requests == ["Double charge", "Missing invoice"]
+
+        release.set()
+        await asyncio.gather(replacement, last)
+        assert requests == ["Double charge", "Missing invoice", "Refund status"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
