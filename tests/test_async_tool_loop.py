@@ -219,3 +219,63 @@ def test_run_holds_slot_until_final_reply(pause_at: str) -> None:
         ]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("fail_at", ["model", "tool"])
+def test_queued_run_proceeds_after_failure(fail_at: str) -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        submitted = asyncio.Event()
+        fail_now = asyncio.Event()
+        failure = TimeoutError(f"{fail_at} timed out")
+        calls: list[str] = []
+
+        class FailingModel(ScriptedModel):
+            async def generate_with_tools_async(
+                self,
+                messages: Sequence[ConversationItem],
+                *,
+                tools: Mapping[str, dict[str, object]],
+            ) -> Message | ToolCall:
+                reply = await super().generate_with_tools_async(messages, tools=tools)
+                if fail_at == "model" and len(self.requests) == 1:
+                    started.set()
+                    await fail_now.wait()
+                    raise failure
+                return reply
+
+        first = Message(Role.USER, "Double charge")
+        second = Message(Role.USER, "Missing invoice")
+        call = ToolCall("a", "lookup_payment", {"payment_id": "pay_123"})
+        model = FailingModel(call, Message(Role.ASSISTANT, "Invoice found"))
+        agent = AsyncAgent(model, max_concurrency=1)
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            started.set()
+            await fail_now.wait()
+            raise failure
+
+        async def submit_second() -> str:
+            submitted.set()
+            result = await agent.run(second.content)
+            return result.output
+
+        active = asyncio.create_task(agent.run(first.content))
+        await started.wait()
+        waiting = asyncio.create_task(submit_second())
+        await submitted.wait()
+        assert model.requests == [(first,)]
+        assert not waiting.done()
+
+        fail_now.set()
+        with pytest.raises(TimeoutError) as raised:
+            await active
+
+        assert raised.value is failure
+        assert await waiting == "Invoice found"
+        assert model.requests == [(first,), (second,)]
+        assert calls == ([] if fail_at == "model" else ["pay_123"])
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
