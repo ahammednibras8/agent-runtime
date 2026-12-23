@@ -351,6 +351,46 @@ def test_async_gemini_rejects_invalid_call(
     assert len(requests) == 1
 
 
+def test_async_gemini_stops_before_repeating_lookup() -> None:
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert len(requests) <= 2
+        call = {
+            "type": "function_call",
+            "id": f"call_{len(requests)}",
+            "name": "lookup_payment",
+            "arguments": {"payment_id": "pay_123"},
+        }
+        return httpx.Response(200, json={"status": "requires_action", "steps": [call]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                calls.append(payment_id)
+                return "paid"
+
+            with pytest.raises(RuntimeError, match="Maximum tool calls exceeded"):
+                await agent.run("Is payment pay_123 paid?", max_tool_calls=1)
+
+    asyncio.run(scenario())
+
+    assert calls == ["pay_123"]
+    assert len(requests) == 2
+    assert json.loads(requests[1].content)["input"][-1] == {
+        "type": "function_result",
+        "name": "lookup_payment",
+        "call_id": "call_1",
+        "result": "paid",
+    }
+
+
 def test_agent_sends_previous_turn_in_second_request() -> None:
     requests: list[httpx.Request] = []
 
