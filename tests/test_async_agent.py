@@ -117,3 +117,61 @@ def test_async_run_rejects_non_assistant_reply(role: Role) -> None:
         asyncio.run(AsyncAgent(model).run(user.content))
 
     assert model.requests == [(user,)]
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, False, 1.5, "2"])
+def test_async_agent_rejects_invalid_concurrency(limit: object) -> None:
+    model = MockModel("Billing")
+    with pytest.raises(ValueError, match="max_concurrency"):
+        AsyncAgent(model, max_concurrency=limit)  # pyright: ignore[reportArgumentType]
+
+    assert model.requests == []
+
+
+def test_async_run_limits_active_tickets_and_preserves_queued_history() -> None:
+    async def scenario() -> None:
+        requests: list[tuple[ConversationItem, ...]] = []
+        started = [asyncio.Event() for _ in range(3)]
+        release = [asyncio.Event() for _ in range(3)]
+
+        class PausedModel:
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                index = len(requests)
+                requests.append(tuple(messages))
+                started[index].set()
+                await release[index].wait()
+                return Message(Role.ASSISTANT, "Done")
+
+        agent = AsyncAgent(PausedModel(), max_concurrency=2)
+        first = asyncio.create_task(agent.run("Double charge"))
+        await started[0].wait()
+        second = asyncio.create_task(agent.run("Password reset"))
+        await started[1].wait()
+
+        submitted = asyncio.Event()
+        previous = Message(Role.USER, "Order 42")
+        history = [previous]
+
+        async def submit_third() -> RunResult:
+            submitted.set()
+            return await agent.run("Missing invoice", message_history=history)
+
+        third = asyncio.create_task(submit_third())
+        await submitted.wait()
+        history.clear()
+        assert len(requests) == 2
+        assert not third.done()
+
+        release[0].set()
+        await started[2].wait()
+        assert not second.done()
+        assert requests[2] == (previous, Message(Role.USER, "Missing invoice"))
+
+        release[1].set()
+        release[2].set()
+        await asyncio.gather(first, second, third)
+        assert len(requests) == 3
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
