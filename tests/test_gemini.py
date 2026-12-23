@@ -236,6 +236,82 @@ def test_async_gemini_payment_lookup() -> None:
     ]
 
 
+def test_async_gemini_replays_signed_history_without_rerunning_tool() -> None:
+    prompt = "Is payment pay_123 paid?"
+    follow_up = "Which payment did you check?"
+    requests: list[httpx.Request] = []
+    calls: list[str] = []
+    tool_steps = [
+        {"type": "thought", "signature": "tool-sig-1"},
+        {"type": "thought", "signature": "tool-sig-2"},
+        {
+            "type": "function_call",
+            "id": "call_42",
+            "name": "lookup_payment",
+            "arguments": {"payment_id": "pay_123"},
+        },
+    ]
+    answer_steps = [
+        _model_output({"type": "text", "text": "Payment is "}),
+        {"type": "thought", "signature": "answer-sig"},
+        _model_output({"type": "text", "text": "paid."}),
+    ]
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "requires_action", "steps": tool_steps}
+            )
+        if len(requests) == 2:
+            return httpx.Response(
+                200, json={"status": "completed", "steps": answer_steps}
+            )
+        reply = _model_output({"type": "text", "text": "pay_123"})
+        return httpx.Response(200, json={"status": "completed", "steps": [reply]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                calls.append(payment_id)
+                return "paid"
+
+            first = await agent.run(prompt, max_tool_calls=1)
+            assert first.output == "Payment is paid."
+            assert calls == ["pay_123"]
+            assert len(requests) == 2
+
+            second = await agent.run(follow_up, message_history=first.messages)
+            assert second.output == "pay_123"
+
+    asyncio.run(scenario())
+
+    assert calls == ["pay_123"]
+    assert len(requests) == 3
+    payloads = [json.loads(request.content) for request in requests]
+    assert all(payload["store"] is False for payload in payloads)
+    history = [
+        {"type": "user_input", "content": [{"type": "text", "text": prompt}]},
+        *tool_steps,
+        {
+            "type": "function_result",
+            "name": "lookup_payment",
+            "call_id": "call_42",
+            "result": "paid",
+        },
+    ]
+    assert payloads[1]["input"] == history
+    assert payloads[2]["input"] == [
+        *history,
+        *answer_steps,
+        {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
+    ]
+
+
 def test_agent_sends_previous_turn_in_second_request() -> None:
     requests: list[httpx.Request] = []
 
