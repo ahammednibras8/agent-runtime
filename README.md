@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline) or [run an async tool loop](#run-an-async-tool-loop-offline) with a custom model. The async OpenAI Responses adapter supports [text replies](#await-a-text-reply-from-openai) and [sequential tool calls](#run-an-async-tool-with-openai). The async [Gemini Interactions adapter](#await-a-text-reply-from-gemini) supports text only. The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline) or [run an async tool loop](#run-an-async-tool-loop-offline) with a custom model. Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -434,9 +434,62 @@ PY
 
 Your application owns the HTTPX client. Reuse it inside the `async with` block, which closes it on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`. This preserves Gemini's ordered steps and [thought signatures](https://aistudio.google.com/docs/thinking#stateless-mode). The displayed text in `result.output` omits those signatures.
 
-`AsyncGeminiModel` waits for one complete text reply. It does not stream or offer tools. Malformed replies and unexpected function calls raise `ValueError`. The adapter disables redirects and propagates HTTP and transport errors without adding retries.
+With no tools registered, `AsyncAgent` makes one request and waits for a complete text reply. `AsyncGeminiModel` raises `ValueError` for malformed replies and unadvertised function calls. The adapter disables redirects and propagates HTTP and transport errors without adding retries.
 
-Run the [async Gemini tests](tests/test_gemini.py) without credentials or network access. They check signed history on a second request, simulate failures, and pause a response to show that another task can run while Gemini is pending.
+### Run an async tool with Gemini
+
+This example checks the same synthetic payment as the [offline tool loop](#run-an-async-tool-loop-offline). The lookup runs locally and never contacts a payment service. Gemini receives the prompt and tool schema. If it requests the lookup, the second request also includes Gemini's earlier steps and the lookup result.
+
+From a [development checkout](#set-up-a-development-checkout), set `GEMINI_API_KEY` in your environment and choose a `GEMINI_MODEL` that supports function calling through Gemini Interactions v1. Running this example makes **up to two live requests** that may incur charges.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+import os
+
+import httpx
+
+from agent_runtime import AsyncAgent
+from agent_runtime.providers.gemini import AsyncGeminiModel
+
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        model = AsyncGeminiModel(
+            model_name=os.environ["GEMINI_MODEL"],
+            api_key=os.environ["GEMINI_API_KEY"],
+            client=client,
+        )
+        agent = AsyncAgent(model)
+        calls: list[str] = []
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            return {"pay_123": "paid"}[payment_id]
+
+        result = await agent.run(
+            "Is payment pay_123 paid? Call lookup_payment once with payment_id "
+            "pay_123. Answer in one sentence with the payment ID and status.",
+            max_tool_calls=1,
+        )
+        print("Lookup IDs:", calls)
+        print(result.output)
+
+
+asyncio.run(main())
+PY
+```
+
+Check the first line to see whether the lookup ran. `Lookup IDs: ['pay_123']` means the agent awaited it once. `Lookup IDs: []` means Gemini answered directly.
+
+The adapter accepts one advertised function call per response. The agent validates the arguments before execution. With `max_tool_calls=1`, Gemini can answer after receiving the result. If it requests another lookup, the agent raises `RuntimeError` before a second execution.
+
+With `store=false`, the adapter replays Gemini's thought steps in order and pairs the function call with its result using the call ID. For a follow-up question, pass `message_history=result.messages` to the next `await agent.run(...)`. This preserves the signatures from both the call and the answer without rerunning the recorded lookup.
+
+In a live check with `gemini-3.5-flash-lite`, both requests returned HTTP 200. The lookup ran once for `pay_123`. The second request replayed the signed thought step and function call, then sent `paid` with the matching call ID. Gemini returned another signed thought step and answered “Payment pay_123 is paid.” The [offline replay test](tests/test_gemini.py) checks that a follow-up preserves both signatures.
+
+Run the [async Gemini tests](tests/test_gemini.py) without credentials or network access. They cover the payment lookup, signed history, invalid calls, execution limits and text-only requests.
 
 ```bash
 uv run --offline --locked pytest -q tests/test_gemini.py -k async
