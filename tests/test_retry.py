@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, call, patch
 import httpx
 import pytest
 
+from agent_runtime import AsyncAgent, RunResult, RunTimeoutError
 from agent_runtime.providers import _retry
 from agent_runtime.providers._retry import is_retryable, retry_after_seconds
 from agent_runtime.providers.gemini import AsyncGeminiModel
@@ -269,3 +270,115 @@ def test_retry_model_request_raises_last_failure() -> None:
     assert raised.value is last
     assert send_once.await_count == 2
     wait.assert_awaited_once_with(10.0)
+
+
+@pytest.mark.parametrize("model_class", [AsyncOpenAIModel, AsyncGeminiModel])
+@pytest.mark.parametrize("cancel_by_caller", [False, True], ids=["deadline", "cancel"])
+def test_interrupted_backoff_releases_slot(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel],
+    cancel_by_caller: bool,
+) -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        elapsed = 0
+        requests: list[httpx.Request] = []
+        lookups: list[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal elapsed
+            requests.append(request)
+            if len(requests) == 1:
+                elapsed += 5
+                if model_class is AsyncOpenAIModel:
+                    call = {
+                        "type": "function_call",
+                        "call_id": "call_42",
+                        "name": "lookup_payment",
+                        "arguments": '{"payment_id": "pay_123"}',
+                    }
+                    return httpx.Response(
+                        200, json={"status": "completed", "output": [call]}
+                    )
+                step = {
+                    "type": "function_call",
+                    "id": "call_42",
+                    "name": "lookup_payment",
+                    "arguments": {"payment_id": "pay_123"},
+                }
+                return httpx.Response(
+                    200, json={"status": "requires_action", "steps": [step]}
+                )
+
+            if len(requests) == 2:
+                elapsed += 12
+                assert b"paid" in request.content
+                return httpx.Response(503, headers={"Retry-After": "10"})
+
+            assert b"Missing invoice" in request.content
+            if model_class is AsyncOpenAIModel:
+                answer = {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Invoice found"}],
+                }
+                return httpx.Response(
+                    200, json={"status": "completed", "output": [answer]}
+                )
+            reply = {
+                "type": "model_output",
+                "content": [{"type": "text", "text": "Invoice found"}],
+            }
+            return httpx.Response(200, json={"status": "completed", "steps": [reply]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = model_class("test", api_key="dummy", client=client, max_retries=1)
+            agent = AsyncAgent(model, max_concurrency=1)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                nonlocal elapsed
+                elapsed += 10
+                lookups.append(payment_id)
+                return "paid"
+
+            with (
+                patch.object(loop, "time", lambda: start + elapsed),
+                patch.object(_retry, "sleep", wraps=asyncio.sleep) as wait,
+            ):
+                active = asyncio.create_task(agent.run("Check pay_123", timeout=30))
+                await asyncio.sleep(0)
+                wait.assert_awaited_once_with(10.0)
+                assert elapsed == 27
+                assert not active.done()
+
+                queued = asyncio.create_task(agent.run("Missing invoice"))
+                await asyncio.sleep(0)
+                assert not queued.done()
+                assert len(requests) == 2
+
+                if cancel_by_caller:
+                    active.cancel()
+                else:
+                    # Cross the deadline at 30 before the retry at 37.
+                    elapsed += 4
+                    tick = asyncio.Event()
+                    loop.call_at(start + elapsed, tick.set)
+                    await tick.wait()
+
+            payment, invoice = await asyncio.wait_for(
+                asyncio.gather(active, queued, return_exceptions=True), timeout=5
+            )
+            if cancel_by_caller:
+                assert isinstance(payment, asyncio.CancelledError)
+                assert active.cancelled()
+            else:
+                assert isinstance(payment, RunTimeoutError)
+
+            assert isinstance(invoice, RunResult)
+            assert invoice.output == "Invoice found"
+            assert len(requests) == 3
+            assert lookups == ["pay_123"]
+
+    asyncio.run(scenario())
