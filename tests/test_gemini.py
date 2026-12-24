@@ -1,11 +1,13 @@
 import asyncio
 import json
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role
+from agent_runtime.providers import _retry
 from agent_runtime.providers.gemini import AsyncGeminiModel, GeminiModel
 
 
@@ -168,10 +170,16 @@ def test_async_agent_replays_signed_history() -> None:
     }
 
 
-def test_async_gemini_payment_lookup() -> None:
+@pytest.mark.parametrize("thought_count", [0, 2])
+@pytest.mark.parametrize("fail_follow_up", [False, True], ids=["success", "retry"])
+def test_async_gemini_payment_lookup(thought_count: int, fail_follow_up: bool) -> None:
     prompt = "Is payment pay_123 paid?"
     requests: list[httpx.Request] = []
     calls: list[str] = []
+    thoughts = [
+        {"type": "thought", "signature": f"tool-sig-{i + 1}"}
+        for i in range(thought_count)
+    ]
     call = {
         "type": "function_call",
         "id": "call_42",
@@ -183,14 +191,22 @@ def test_async_gemini_payment_lookup() -> None:
         requests.append(request)
         if len(requests) == 1:
             return httpx.Response(
-                200, json={"status": "requires_action", "steps": [call]}
+                200, json={"status": "requires_action", "steps": [*thoughts, call]}
             )
+        if fail_follow_up and len(requests) == 2:
+            return httpx.Response(503, headers={"Retry-After": "10"})
+
         answer = _model_output({"type": "text", "text": "Payment is paid."})
         return httpx.Response(200, json={"status": "completed", "steps": [answer]})
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            model = AsyncGeminiModel(
+                "test-model",
+                api_key="dummy-key",
+                client=client,
+                max_retries=1 if fail_follow_up else 0,
+            )
             agent = AsyncAgent(model)
 
             @agent.tool
@@ -202,11 +218,20 @@ def test_async_gemini_payment_lookup() -> None:
             assert result.output == "Payment is paid."
             assert not client.is_closed
 
-    asyncio.run(scenario())
+    with patch.object(_retry, "sleep") as wait:
+        asyncio.run(scenario())
 
     assert calls == ["pay_123"]
-    assert len(requests) == 2
-    first, second = [json.loads(request.content) for request in requests]
+    if fail_follow_up:
+        assert len(requests) == 3
+        assert requests[2].content == requests[1].content
+        wait.assert_awaited_once_with(10.0)
+    else:
+        assert len(requests) == 2
+        wait.assert_not_awaited()
+
+    first = json.loads(requests[0].content)
+    second = json.loads(requests[1].content)
     assert first["store"] is False and second["store"] is False
     assert first.get("tools") == [
         {
@@ -226,6 +251,7 @@ def test_async_gemini_payment_lookup() -> None:
     ]
     assert second["input"] == [
         *first["input"],
+        *thoughts,
         call,
         {
             "type": "function_result",
