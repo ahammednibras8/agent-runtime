@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs.
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -73,7 +73,7 @@ PY
 The first model call requests `multiply`. The runner validates the arguments, applies the default factor of 2, and executes the tool once. It appends the request and a `ToolResult` with the same `call_id` to the transcript. The second model call receives that transcript and returns the answer.
 
 - Each model turn returns one `ToolCall` or an assistant `Message`. Text such as `multiply(value=4)` stays text and never triggers execution.
-- `max_tool_calls` defaults to 10 per run. Set it to 0 to disallow execution. After the last allowed call, the model can still answer, but another tool request raises `RuntimeError` before the tool runs.
+- `max_tool_calls` defaults to 10 per run. Set it to 0 to disallow execution. After the last allowed call, the model can still answer, but another tool request raises [`ToolCallLimitError`](#handle-execution-limits) before the tool runs.
 - Unknown tools, invalid arguments, and tool exceptions stop the run without a retry. A tool that raises may already have changed external state.
 
 ## Roadmap
@@ -346,7 +346,7 @@ PY
 
 - Register an `async def` coroutine function with `@agent.tool`. Registration rejects regular functions, generators and async generators with `TypeError`. Use nonblocking I/O inside the coroutine so other tasks can run while it waits.
 - For a direct lookup, replace the run and print lines in `main()` with `print(await agent.execute_tool("lookup_payment", {"payment_id": "pay_123"}))`. This prints `paid` without calling the model. Both agents use the same [input schemas and strict argument validation](#register-validate-and-execute-tools).
-- Within each run, tools execute one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises `RuntimeError` before a second lookup starts.
+- Within each run, tools execute one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises [`ToolCallLimitError`](#handle-execution-limits) before a second lookup starts.
 - Tool failures and cancellation propagate to the caller. The runner stops without retrying or making another model request. Cancellation cannot undo a side effect that already occurred.
 
 The [async loop tests](tests/test_async_tool_loop.py) use `asyncio.Event` to pause the lookup, check that another task can run, and verify cancellation.
@@ -362,15 +362,49 @@ In the [offline payment example](#run-an-async-tool-loop-offline), `timeout=30` 
 Pass `timeout` by keyword in seconds as an `int` or `float` greater than zero and at most `sys.float_info.max` (Python's largest finite float). Omit it or pass `None` for no run deadline. Invalid values, including booleans and integers above this limit, raise `ValueError` before the run queues or calls the model.
 
 - **One local deadline.** `AsyncAgent.run()` starts one [`asyncio.timeout()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout) before waiting for a slot. It covers every model request and awaited tool, even with unlimited concurrency. A ticket that expires in the queue never calls the model or a tool. An active run releases its slot during cleanup.
-- **Cooperative cancellation.** When the deadline expires, Python cancels the task and the caller receives `TimeoutError` after cleanup. Blocking code can delay cancellation. If a tool catches `asyncio.CancelledError` to clean up, it should re-raise it. Explicit cancellation by the caller still raises `asyncio.CancelledError`.
+- **Cooperative cancellation.** When the deadline expires, Python cancels the task and the caller receives [`RunTimeoutError`](#handle-execution-limits) after cleanup. Blocking code can delay cancellation. If a tool catches `asyncio.CancelledError` to clean up, it should re-raise it. If cleanup itself raises an exception, the runner passes that exception through unchanged. Explicit cancellation by the caller still raises `asyncio.CancelledError`.
 - **Network timeouts.** [HTTPX timeouts](https://www.python-httpx.org/advanced/timeouts/) separately limit operations such as connecting or waiting for the next chunk of data. If an HTTP request or tool fails first, its original error propagates. The SDK does not send the run deadline to remote services.
-- **Side effects.** The runner does not retry. A remote service may already have processed a payment even if the run timed out waiting for confirmation. Check the payment status before retrying.
 
 Run the queue, model and tool timeout tests offline. The shared deadline test simulates 36 seconds of work and checks that a 30-second budget expires while a 40-second budget succeeds.
 
 ```bash
 uv run --offline --locked pytest -q tests/test_async_agent.py tests/test_async_tool_loop.py -k "timeout or times_out or deadline"
 ```
+
+### Handle execution limits
+
+Suppose the payment lookup raises `TimeoutError` five seconds into a 30-second run. The run stops with 25 seconds left and the caller receives the original exception. If the run spends all 30 seconds waiting for a slot, the caller gets `RunTimeoutError`. In that case, the model and lookup never started.
+
+Catch the specific exceptions first. Python uses the first matching handler. Existing `except TimeoutError` handlers also catch `RunTimeoutError`, and `except RuntimeError` handlers also catch `ToolCallLimitError`.
+
+In the [offline payment example](#run-an-async-tool-loop-offline), update the `agent_runtime` import as shown below. Add `show_payment_status()` above `main()`. Inside `main()`, replace the call to `agent.run()` and the three print statements with `await show_payment_status(agent)`.
+
+```python
+from agent_runtime import AsyncAgent, RunTimeoutError, ToolCallLimitError
+
+
+async def show_payment_status(agent: AsyncAgent) -> None:
+    try:
+        result = await agent.run(
+            "Is payment pay_123 paid?", max_tool_calls=1, timeout=30
+        )
+    except RunTimeoutError:
+        print("The run deadline expired.")
+    except ToolCallLimitError:
+        print("The agent reached its tool call limit.")
+    except TimeoutError:
+        print("The model or tool timed out.")
+    else:
+        print(result.output)
+```
+
+Try each change separately with the local model.
+
+- Set `max_tool_calls=0` to block the first lookup. Both `Agent.run()` and `AsyncAgent.run()` raise `ToolCallLimitError` before executing the extra call.
+- Replace the return statement in `lookup_payment()` with `raise TimeoutError("Payment service timed out")`. The last handler prints `The model or tool timed out.`
+- Set `timeout=0.05` and put `await asyncio.sleep(1)` before the return statement in `lookup_payment()`. The first handler prints `The run deadline expired.`
+
+**Before retrying a payment**, check its status. A service can complete a charge before the confirmation reaches the caller. A timeout alone cannot tell you whether the charge went through. The runner never retries automatically.
 
 ### Await a text reply from OpenAI
 
@@ -456,7 +490,7 @@ PY
 
 Check the first line to see whether the tool ran. `Lookup IDs: ['pay_123']` means the agent awaited the lookup once. An empty list means the model answered directly.
 
-The agent advertises only its registered tools and validates arguments before execution. With `store=false`, the second request replays any encrypted reasoning items in order, followed by the function call and its result with the same `call_id`. With `max_tool_calls=1`, the model can still answer after the lookup. If it asks for another lookup, the agent raises `RuntimeError` before executing it.
+The agent advertises only its registered tools and validates arguments before execution. With `store=false`, the second request replays any encrypted reasoning items in order, followed by the function call and its result with the same `call_id`. With `max_tool_calls=1`, the model can still answer after the lookup. If it asks for another lookup, the agent raises `ToolCallLimitError` before executing it.
 
 In a live check with `gpt-5.4-nano-2026-03-17`, both requests returned HTTP 200. The lookup ran once for `pay_123`, and the model answered “Payment ID pay_123 has status paid.” That run returned no reasoning items. The [offline tests](tests/test_openai.py) cover replay with and without those items, invalid calls and the execution limit.
 
@@ -548,7 +582,7 @@ PY
 
 Check the first line to see whether the lookup ran. `Lookup IDs: ['pay_123']` means the agent awaited it once. `Lookup IDs: []` means Gemini answered directly.
 
-The adapter accepts one advertised function call per response. The agent validates the arguments before execution. With `max_tool_calls=1`, Gemini can answer after receiving the result. If it requests another lookup, the agent raises `RuntimeError` before a second execution.
+The adapter accepts one advertised function call per response. The agent validates the arguments before execution. With `max_tool_calls=1`, Gemini can answer after receiving the result. If it requests another lookup, the agent raises `ToolCallLimitError` before a second execution.
 
 With `store=false`, the adapter replays Gemini's thought steps in order and pairs the function call with its result using the call ID. For a follow-up question, pass `message_history=result.messages` to the next `await agent.run(...)`. This preserves the signatures from both the call and the answer without rerunning the recorded lookup.
 
@@ -725,7 +759,7 @@ with httpx.Client(timeout=30.0) as client:
 PY
 ```
 
-Gemini can answer directly or request `read_project_readme`. The runner validates the arguments, executes the function locally and sends the result back. With `max_tool_calls=1`, a second tool request raises `RuntimeError` before another execution. For text alone, omit the tool registration and call `agent.run("What is an HTTP adapter?")`.
+Gemini can answer directly or request `read_project_readme`. The runner validates the arguments, executes the function locally and sends the result back. With `max_tool_calls=1`, a second tool request raises `ToolCallLimitError` before another execution. For text alone, omit the tool registration and call `agent.run("What is an HTTP adapter?")`.
 
 The adapter sends `POST https://generativelanguage.googleapis.com/v1/interactions` with `x-goog-api-key` authentication and no dated `Api-Revision` header. It follows the [Gemini Interactions v1 REST reference](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1).
 
