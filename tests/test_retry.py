@@ -1,11 +1,12 @@
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 import httpx
 import pytest
 
 from agent_runtime.providers import _retry
-from agent_runtime.providers._retry import is_retryable
+from agent_runtime.providers._retry import is_retryable, retry_after_seconds
 from agent_runtime.providers.gemini import AsyncGeminiModel
 from agent_runtime.providers.openai import AsyncOpenAIModel
 
@@ -106,3 +107,51 @@ def test_backoff_delay_uses_capped_full_jitter(
 
     draw.assert_called_once_with(0.0, upper_bound)
     assert delay == sample
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10", 10.0),
+        ("0", 0.0),
+        (" \t010", 10.0),
+        ("Thu, 24 Dec 2026 12:00:10 GMT", 10.0),
+        ("Thursday, 24-Dec-26 12:00:10 GMT", 10.0),
+        ("Thu Dec 24 12:00:10 2026", 10.0),
+        ("Thu, 24 Dec 2026 11:59:59 GMT", 0.0),
+        (None, None),
+        ("", None),
+        ("-1", None),
+        ("1.5", None),
+        ("1e2", None),
+        ("１２", None),
+        ("Thu, 31 Feb 2026 12:00:10 GMT", None),
+        ("Thu, 24 Dec 2026 12:00:10 GMT, 5", None),
+        pytest.param("9" * 400, None, id="overflow"),
+    ],
+)
+def test_retry_after_seconds(value: str | None, expected: float | None) -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+
+    assert retry_after_seconds(value, now=now) == expected
+
+
+def test_retry_after_resolves_two_digit_year_relative_to_now() -> None:
+    now = datetime(2069, 12, 24, 12, tzinfo=UTC)
+    value = "Tuesday, 24-Dec-69 12:00:10 GMT"
+
+    assert retry_after_seconds(value, now=now) == 10.0
+
+
+def test_retry_after_applies_cutoff_only_to_two_digit_years() -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    cutoff = datetime(2076, 12, 24, 12, tzinfo=UTC)
+    expected = (cutoff - now).total_seconds()
+
+    at_limit = "Thursday, 24-Dec-76 12:00:00 GMT"
+    past_limit = "Friday, 24-Dec-76 12:00:01 GMT"
+    explicit_year = "Thu, 24 Dec 2076 12:00:01 GMT"
+
+    assert retry_after_seconds(at_limit, now=now) == expected
+    assert retry_after_seconds(past_limit, now=now) == 0.0
+    assert retry_after_seconds(explicit_year, now=now) == expected + 1

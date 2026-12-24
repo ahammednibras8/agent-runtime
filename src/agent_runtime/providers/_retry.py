@@ -1,9 +1,20 @@
+import math
+import re
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from random import uniform
 
 import httpx
 
 _INITIAL_BACKOFF_SECONDS = 0.5
 _MAX_BACKOFF_DOUBLINGS = 4
+
+_HTTP_DATE = re.compile(
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT"
+    r"|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), "
+    r"\d{2}-[A-Z][a-z]{2}-\d{2} \d\d:\d\d:\d\d GMT"
+    r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d \d{4}"
+)
 
 
 def is_retryable(error: httpx.HTTPError) -> bool:
@@ -24,3 +35,45 @@ def backoff_delay(retries_used: int) -> float:
     doublings = min(retries_used, _MAX_BACKOFF_DOUBLINGS)
     upper_bound = _INITIAL_BACKOFF_SECONDS * 2**doublings
     return uniform(0.0, upper_bound)
+
+
+def _resolve_rfc850_year(retry_at: datetime, now: datetime) -> datetime:
+    """Use HTTP's rolling 50-year cutoff for a two-digit year."""
+    now = now.astimezone(UTC)
+    cutoff_year = now.year + 50
+    century = (cutoff_year // 100) * 100
+    year = century + retry_at.year % 100
+
+    candidate = (year, retry_at.month, retry_at.day, retry_at.time())
+    cutoff = (cutoff_year, now.month, now.day, now.time())
+    if candidate > cutoff:
+        year -= 100
+
+    return retry_at.replace(year=year)
+
+
+def retry_after_seconds(value: str | None, *, now: datetime) -> float | None:
+    """Return the requested delay in seconds, or None for an unusable header."""
+    if value is None or not value.isascii():
+        return None
+
+    value = value.strip(" \t")
+    if value.isdecimal():
+        seconds = float(value)
+        return seconds if math.isfinite(seconds) else None
+
+    if not _HTTP_DATE.fullmatch(value):
+        return None
+
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if "-" in value:  # Only the RFC 850 format uses hyphens.
+            retry_at = _resolve_rfc850_year(retry_at, now)
+    except ValueError:
+        return None
+
+    if retry_at.tzinfo is None:
+        # The legacy asctime format omits GMT but still means UTC.
+        retry_at = retry_at.replace(tzinfo=UTC)
+
+    return max(0.0, (retry_at - now).total_seconds())
