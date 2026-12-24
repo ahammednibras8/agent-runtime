@@ -155,3 +155,59 @@ def test_retry_after_applies_cutoff_only_to_two_digit_years() -> None:
     assert retry_after_seconds(at_limit, now=now) == expected
     assert retry_after_seconds(past_limit, now=now) == 0.0
     assert retry_after_seconds(explicit_year, now=now) == expected + 1
+
+
+def _unavailable_error(headers: dict[str, str]) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://model.test/")
+    response = httpx.Response(503, headers=headers, request=request)
+
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        response.raise_for_status()
+
+    return raised.value
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10", 10.0),
+        ("0", 0.0),
+        ("Thu, 24 Dec 2026 12:00:10 GMT", 10.0),
+        ("Thu, 24 Dec 2026 11:59:59 GMT", 0.0),
+    ],
+)
+def test_retry_delay_prefers_retry_after(value: str, expected: float) -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    error = _unavailable_error({"retry-after": value})
+
+    with patch.object(_retry, "backoff_delay", return_value=0.3) as backoff:
+        delay = _retry.retry_delay(error, retries_used=0, now=now)
+
+    assert delay == expected
+    backoff.assert_not_called()
+
+
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "later"}])
+def test_retry_delay_falls_back_to_backoff(headers: dict[str, str]) -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    error = _unavailable_error(headers)
+
+    with patch.object(_retry, "backoff_delay", return_value=0.3) as backoff:
+        delay = _retry.retry_delay(error, retries_used=2, now=now)
+
+    assert delay == 0.3
+    backoff.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ConnectTimeout])
+def test_retry_delay_for_connection_failure(
+    error_type: type[httpx.TransportError],
+) -> None:
+    now = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    error = error_type("Connection failed")
+
+    with patch.object(_retry, "backoff_delay", return_value=0.3) as backoff:
+        delay = _retry.retry_delay(error, retries_used=2, now=now)
+
+    assert delay == 0.3
+    backoff.assert_called_once_with(2)

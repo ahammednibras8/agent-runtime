@@ -77,3 +77,14 @@ def retry_after_seconds(value: str | None, *, now: datetime) -> float | None:
         retry_at = retry_at.replace(tzinfo=UTC)
 
     return max(0.0, (retry_at - now).total_seconds())
+
+
+def retry_delay(error: httpx.HTTPError, *, retries_used: int, now: datetime) -> float:
+    """Choose the delay in seconds for an already approved retry."""
+    if isinstance(error, httpx.HTTPStatusError):
+        value = error.response.headers.get("Retry-After")
+        delay = retry_after_seconds(value, now=now)
+        if delay is not None:
+            return delay
+
+    return backoff_delay(retries_used)
