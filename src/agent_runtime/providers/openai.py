@@ -7,6 +7,7 @@ import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.providers._json import decode_json
+from agent_runtime.providers._retry import validate_max_retries
 
 
 @dataclass(frozen=True)
@@ -61,10 +62,12 @@ class AsyncOpenAIModel:
         *,
         api_key: str,
         client: httpx.AsyncClient,
+        max_retries: int = 0,
     ) -> None:
         self._model_name = model_name
         self._api_key = api_key
         self._client = client
+        self._max_retries = validate_max_retries(max_retries)
 
     async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
         reply = await self.generate_with_tools_async(messages, tools={})
