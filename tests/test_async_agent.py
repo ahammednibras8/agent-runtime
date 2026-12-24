@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_runtime import Agent, AsyncAgent, RunResult
+from agent_runtime import Agent, AsyncAgent, RunResult, RunTimeoutError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel
 
@@ -79,7 +79,7 @@ def test_async_run_propagates_the_original_exception_without_retrying() -> None:
     user = Message(Role.USER, "I was charged twice")
 
     with pytest.raises(TimeoutError) as raised:
-        asyncio.run(AsyncAgent(model).run(user.content))
+        asyncio.run(AsyncAgent(model).run(user.content, timeout=30))
 
     assert raised.value is failure
     assert model.requests == [(user,)]
@@ -305,7 +305,7 @@ def test_queued_timeout_preserves_capacity() -> None:
 
         try:
             for payment_id in ("pay_123", "pay_456"):
-                with pytest.raises(TimeoutError):
+                with pytest.raises(RunTimeoutError):
                     await agent.run(f"Is payment {payment_id} paid?", timeout=0.05)
                 assert model.requests == ["Double charge"]
                 assert not first.done()
@@ -327,7 +327,7 @@ def test_blocked_model_times_out_without_retrying(limit: int | None) -> None:
         agent = AsyncAgent(model, max_concurrency=limit)
         prompt = "Is payment pay_123 paid?"
 
-        with pytest.raises(TimeoutError):
+        with pytest.raises(RunTimeoutError):
             await agent.run(prompt, timeout=0.05)
 
         assert model.requests == [prompt]

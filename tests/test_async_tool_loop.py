@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_runtime import AsyncAgent, ToolCallLimitError
+from agent_runtime import AsyncAgent, RunTimeoutError, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 
 
@@ -105,7 +105,10 @@ def test_async_run_blocks_lookups_beyond_limit(limit: int) -> None:
     assert len(model.requests) == limit + 1
 
 
-def test_async_run_propagates_payment_timeout_without_retrying() -> None:
+@pytest.mark.parametrize("during_cleanup", [False, True])
+def test_async_run_propagates_payment_timeout_without_retrying(
+    during_cleanup: bool,
+) -> None:
     user = Message(Role.USER, "I was charged twice.")
     call = ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
     model = ScriptedModel(call)
@@ -116,10 +119,16 @@ def test_async_run_propagates_payment_timeout_without_retrying() -> None:
     @agent.tool
     async def lookup_payment(payment_id: str) -> str:
         calls.append(payment_id)
+        if during_cleanup:
+            try:
+                await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise failure from None
+            pytest.fail("The run deadline should have cancelled the lookup")
         raise failure
 
     with pytest.raises(TimeoutError) as raised:
-        asyncio.run(agent.run(user.content))
+        asyncio.run(agent.run(user.content, timeout=0.05 if during_cleanup else 30))
 
     assert raised.value is failure
     assert calls == ["pay_123"]
@@ -147,7 +156,7 @@ def test_cancelling_run_stops_payment_lookup_without_retrying() -> None:
                 raise
             pytest.fail("The lookup should have been cancelled")
 
-        pending = asyncio.create_task(agent.run(user.content))
+        pending = asyncio.create_task(agent.run(user.content, timeout=30))
         await started.wait()
         pending.cancel()
 
@@ -304,9 +313,10 @@ def test_run_timeout_cancels_payment_lookup_and_releases_slot() -> None:
                 raise
             pytest.fail("The lookup should have been cancelled")
 
-        with pytest.raises(TimeoutError):
+        with pytest.raises(TimeoutError) as raised:
             await agent.run(user.content, timeout=0.05)
 
+        assert isinstance(raised.value, RunTimeoutError)
         assert cancelled.is_set()
         assert calls == ["pay_123"]
         assert model.requests == [(user,)]
@@ -358,7 +368,7 @@ def test_model_and_payment_lookup_share_one_deadline(budget: int) -> None:
 
         with patch.object(loop, "time", lambda: real_time() + elapsed):
             if budget == 30:
-                with pytest.raises(TimeoutError):
+                with pytest.raises(RunTimeoutError):
                     await agent.run(user.content, timeout=budget)
             else:
                 result = await agent.run(user.content, timeout=budget)

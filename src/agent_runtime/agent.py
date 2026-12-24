@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from agent_runtime.errors import ToolCallLimitError
+from agent_runtime.errors import RunTimeoutError, ToolCallLimitError
 from agent_runtime.messages import (
     ConversationItem,
     Message,
@@ -264,12 +264,24 @@ class AsyncAgent(_ToolRegistry):
 
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
 
-        async with asyncio.timeout(timeout):
-            if self._semaphore is None:
-                return await self._run(inputs, max_tool_calls)
+        deadline = asyncio.timeout(timeout)
+        inner_timeout = False
+        try:
+            async with deadline:
+                try:
+                    if self._semaphore is None:
+                        return await self._run(inputs, max_tool_calls)
 
-            async with self._semaphore:
-                return await self._run(inputs, max_tool_calls)
+                    async with self._semaphore:
+                        return await self._run(inputs, max_tool_calls)
+                except TimeoutError:
+                    # A tool can time out even during cancellation cleanup.
+                    inner_timeout = True
+                    raise
+        except TimeoutError as exc:
+            if inner_timeout or not deadline.expired():
+                raise
+            raise RunTimeoutError("Run deadline exceeded") from exc
 
     async def _run(
         self,
