@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)) and sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)). The v0.2.0 release wheel does not include these async APIs or the new [execution errors](#handle-execution-limits).
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). The v0.2.0 release wheel does not include these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -235,7 +235,7 @@ PY
 
 Awaiting `agent.run(...)` gives you the same `RunResult` type as a synchronous run. Pass `message_history=result.messages` to [continue the conversation](#continue-or-branch-a-conversation). Both runners apply the same system prompt and assistant role checks.
 
-An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. When no tools are registered or the model lacks `generate_with_tools_async`, the agent calls `generate_async` once. It propagates model errors without retrying and raises `RuntimeError` if this text-only request returns a `ToolCall`.
+An async model implements `agent_runtime.models.AsyncModel` by providing `async def generate_async(self, messages)`. When no tools are registered or the model lacks `generate_with_tools_async`, the agent calls `generate_async` once. It propagates errors from the model and raises `RuntimeError` if this text-only request returns a `ToolCall`.
 
 The mock replies immediately. To see another task make progress while a reply is pending, run the [test that pauses the model with asyncio events](tests/test_async_agent.py).
 
@@ -363,7 +363,7 @@ Pass `timeout` by keyword in seconds as an `int` or `float` greater than zero an
 
 - **One local deadline.** `AsyncAgent.run()` starts one [`asyncio.timeout()`](https://docs.python.org/3/library/asyncio-task.html#asyncio.timeout) before waiting for a slot. It covers every model request and awaited tool, even with unlimited concurrency. A ticket that expires in the queue never calls the model or a tool. An active run releases its slot during cleanup.
 - **Cooperative cancellation.** When the deadline expires, Python cancels the task and the caller receives [`RunTimeoutError`](#handle-execution-limits) after cleanup. Blocking code can delay cancellation. If a tool catches `asyncio.CancelledError` to clean up, it should re-raise it. If cleanup itself raises an exception, the runner passes that exception through unchanged. Explicit cancellation by the caller still raises `asyncio.CancelledError`.
-- **Network timeouts.** [HTTPX timeouts](https://www.python-httpx.org/advanced/timeouts/) separately limit operations such as connecting or waiting for the next chunk of data. If an HTTP request or tool fails first, its original error propagates. The SDK does not send the run deadline to remote services.
+- **Network timeouts.** [HTTPX timeouts](https://www.python-httpx.org/advanced/timeouts/) separately limit operations such as connecting or waiting for the next chunk of data. If the model or tool raises before the deadline, its original error propagates. The SDK does not send the run deadline to remote services.
 
 Run the queue, model and tool timeout tests offline. The shared deadline test simulates 36 seconds of work and checks that a 30-second budget expires while a 40-second budget succeeds.
 
@@ -404,7 +404,35 @@ Try each change separately with the local model.
 - Replace the return statement in `lookup_payment()` with `raise TimeoutError("Payment service timed out")`. The last handler prints `The model or tool timed out.`
 - Set `timeout=0.05` and put `await asyncio.sleep(1)` before the return statement in `lookup_payment()`. The first handler prints `The run deadline expired.`
 
-**Before retrying a payment**, check its status. A service can complete a charge before the confirmation reaches the caller. A timeout alone cannot tell you whether the charge went through. The runner never retries automatically.
+**Before retrying a payment**, check its status. A service can complete a charge before the confirmation reaches the caller. A timeout alone cannot tell you whether the charge went through. The runner never automatically repeats a failed tool or restarts a run.
+
+### Retry an async model request
+
+The model asks for `lookup_payment("pay_123")`. The lookup returns `"paid"`, but the follow-up request gets HTTP 503. Restarting the run could repeat the lookup. With `max_retries=1`, the adapter resends the same follow-up, including the call ID, result and provider history. If that succeeds, the run finishes after **three HTTP attempts and one lookup**.
+
+Retries are off by default (`max_retries=0`). To opt in, add `max_retries=1` to the model constructor in the [OpenAI](#run-an-async-tool-with-openai) or [Gemini](#run-an-async-tool-with-gemini) example. Here is the change for OpenAI.
+
+```python
+model = AsyncOpenAIModel(
+    model_name=os.environ["OPENAI_MODEL"],
+    api_key=os.environ["OPENAI_API_KEY"],
+    client=client,
+    max_retries=1,
+)
+```
+
+**A provider may process or charge for the same request more than once.** Each model request gets its own retry limit. With one retry, the initial request and the follow-up each get up to two SDK attempts, for up to four in this example. A custom HTTP transport can add its own retries.
+
+- **Configuration.** `AsyncOpenAIModel` and `AsyncGeminiModel` accept `max_retries` by keyword. Negative values, booleans and non-integers raise `ValueError` at construction.
+- **Failures.** Only `httpx.ConnectError`, `httpx.ConnectTimeout` and HTTP 503 qualify. Read timeouts, authentication failures, malformed replies and tool errors propagate immediately. When retries run out, the adapter raises the last error.
+- **Timing.** The adapter waits without blocking the event loop. It picks a random delay between zero and a limit that starts at 0.5 seconds and doubles up to 8 seconds. A valid `Retry-After` on a 503 overrides this delay, even above 8 seconds. It can specify whole seconds or an HTTP date. Zero or a past date allows an immediate retry.
+- **Deadline.** All attempts and waits share the [original run deadline](#set-a-deadline-for-an-entire-run). Cancellation or expiry during a wait releases the concurrency slot and prevents the next attempt.
+
+Run the payment retry tests offline. They check that both follow-up bodies match, including any OpenAI encrypted reasoning or Gemini thought signatures.
+
+```bash
+uv run --offline --locked pytest -q tests/test_openai.py tests/test_gemini.py -k "payment_lookup and retry"
+```
 
 ### Await a text reply from OpenAI
 
@@ -439,7 +467,7 @@ PY
 
 Your application owns the HTTPX client. Reuse it for more runs inside the `async with` block, which closes the client on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`.
 
-With no tools registered, `AsyncAgent` makes one request and waits for a complete text reply. `AsyncOpenAIModel` raises `ValueError` for malformed replies, incomplete responses and requests for unadvertised tools. It disables redirects and propagates HTTP and transport errors without adding retries.
+With no tools registered, `AsyncAgent` asks for a complete text reply. `AsyncOpenAIModel` raises `ValueError` for malformed replies, incomplete responses and requests for unadvertised tools. It disables redirects and makes one HTTP attempt by default. You can [enable retries](#retry-an-async-model-request).
 
 ### Run an async tool with OpenAI
 
@@ -533,7 +561,7 @@ PY
 
 Your application owns the HTTPX client. Reuse it inside the `async with` block, which closes it on exit. Each run sends `store=false`. To continue the ticket, pass `message_history=result.messages` to the next `await agent.run(...)`. This preserves Gemini's ordered steps and [thought signatures](https://aistudio.google.com/docs/thinking#stateless-mode). The displayed text in `result.output` omits those signatures.
 
-With no tools registered, `AsyncAgent` makes one request and waits for a complete text reply. `AsyncGeminiModel` raises `ValueError` for malformed replies and unadvertised function calls. The adapter disables redirects and propagates HTTP and transport errors without adding retries.
+With no tools registered, `AsyncAgent` asks for a complete text reply. `AsyncGeminiModel` raises `ValueError` for malformed replies and unadvertised function calls. The adapter disables redirects and makes one HTTP attempt by default. You can [enable retries](#retry-an-async-model-request).
 
 ### Run an async tool with Gemini
 
