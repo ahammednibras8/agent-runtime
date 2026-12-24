@@ -1,8 +1,10 @@
 import asyncio
+from unittest.mock import patch
 
 import httpx
 import pytest
 
+from agent_runtime.providers import _retry
 from agent_runtime.providers._retry import is_retryable
 from agent_runtime.providers.gemini import AsyncGeminiModel
 from agent_runtime.providers.openai import AsyncOpenAIModel
@@ -81,3 +83,26 @@ def test_async_model_rejects_invalid_max_retries(
                 )
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("retries_used", "upper_bound"),
+    [
+        (0, 0.5),
+        (1, 1.0),
+        (2, 2.0),
+        (3, 4.0),
+        (4, 8.0),
+        (5, 8.0),
+        (10_000, 8.0),
+    ],
+)
+@pytest.mark.parametrize("sample", [0.0, 0.25])
+def test_backoff_delay_uses_capped_full_jitter(
+    retries_used: int, upper_bound: float, sample: float
+) -> None:
+    with patch.object(_retry, "uniform", return_value=sample) as draw:
+        delay = _retry.backoff_delay(retries_used)
+
+    draw.assert_called_once_with(0.0, upper_bound)
+    assert delay == sample
