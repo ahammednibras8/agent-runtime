@@ -7,7 +7,7 @@ import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.providers._json import decode_json
-from agent_runtime.providers._retry import validate_max_retries
+from agent_runtime.providers._retry import retry_model_request, validate_max_retries
 
 
 @dataclass(frozen=True)
@@ -82,13 +82,16 @@ class AsyncOpenAIModel:
     ) -> Message | ToolCall:
         payload = _build_payload(self._model_name, messages, tools=tools)
 
-        response = await self._client.post(
-            "https://api.openai.com/v1/responses",
-            headers={"Authorization": f"Bearer {self._api_key}"},
-            json=payload,
-            follow_redirects=False,
-        )
-        return _read_response(response, tools=tools)
+        async def send_once() -> Message | ToolCall:
+            response = await self._client.post(
+                "https://api.openai.com/v1/responses",
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                json=payload,
+                follow_redirects=False,
+            )
+            return _read_response(response, tools=tools)
+
+        return await retry_model_request(send_once, max_retries=self._max_retries)
 
 
 def _build_payload(

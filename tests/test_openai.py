@@ -1,11 +1,13 @@
 import asyncio
 import json
+from unittest.mock import patch
 
 import httpx
 import pytest
 
 from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role
+from agent_runtime.providers import _retry
 from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
 
 
@@ -555,7 +557,10 @@ def test_shared_model_keeps_text_and_tools_separate() -> None:
 
 
 @pytest.mark.parametrize("reasoning_count", [0, 2])
-def test_async_openai_payment_lookup(reasoning_count: int) -> None:
+@pytest.mark.parametrize("fail_follow_up", [False, True], ids=["success", "retry"])
+def test_async_openai_payment_lookup(
+    reasoning_count: int, fail_follow_up: bool
+) -> None:
     requests: list[httpx.Request] = []
     calls: list[str] = []
 
@@ -574,12 +579,20 @@ def test_async_openai_payment_lookup(reasoning_count: int) -> None:
 
     async def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if fail_follow_up and len(requests) == 2:
+            return httpx.Response(503, headers={"Retry-After": "10"})
+
         items = [*reasoning, call] if len(requests) == 1 else [answer]
         return httpx.Response(200, json={"status": "completed", "output": items})
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            model = AsyncOpenAIModel(
+                "test-model",
+                api_key="dummy-key",
+                client=client,
+                max_retries=1 if fail_follow_up else 0,
+            )
             agent = AsyncAgent(model)
 
             @agent.tool
@@ -590,12 +603,20 @@ def test_async_openai_payment_lookup(reasoning_count: int) -> None:
             result = await agent.run("Is pay_123 paid?", max_tool_calls=1)
             assert result.output == "Payment is paid."
 
-    asyncio.run(scenario())
+    with patch.object(_retry, "sleep") as wait:
+        asyncio.run(scenario())
 
     assert calls == ["pay_123"]
-    assert len(requests) == 2
+    if fail_follow_up:
+        assert len(requests) == 3
+        assert requests[2].content == requests[1].content
+        wait.assert_awaited_once_with(10.0)
+    else:
+        assert len(requests) == 2
+        wait.assert_not_awaited()
 
-    first, second = [json.loads(request.content) for request in requests]
+    first = json.loads(requests[0].content)
+    second = json.loads(requests[1].content)
 
     assert first["tools"][0]["name"] == "lookup_payment"
     assert first["tools"][0]["parameters"]["required"] == ["payment_id"]
