@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_runtime import AsyncAgent
+from agent_runtime import AsyncAgent, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 
 
@@ -96,9 +96,11 @@ def test_async_run_blocks_lookups_beyond_limit(limit: int) -> None:
         calls.append(payment_id)
         return "paid"
 
-    with pytest.raises(RuntimeError, match="Maximum tool calls exceeded"):
+    with pytest.raises(RuntimeError) as raised:
         asyncio.run(agent.run("I was charged twice.", max_tool_calls=limit))
 
+    assert isinstance(raised.value, ToolCallLimitError)
+    assert str(raised.value) == "Maximum tool calls exceeded"
     assert calls == ["pay_123"] * limit
     assert len(model.requests) == limit + 1
 
