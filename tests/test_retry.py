@@ -290,25 +290,7 @@ def test_interrupted_backoff_releases_slot(
             requests.append(request)
             if len(requests) == 1:
                 elapsed += 5
-                if model_class is AsyncOpenAIModel:
-                    call = {
-                        "type": "function_call",
-                        "call_id": "call_42",
-                        "name": "lookup_payment",
-                        "arguments": '{"payment_id": "pay_123"}',
-                    }
-                    return httpx.Response(
-                        200, json={"status": "completed", "output": [call]}
-                    )
-                step = {
-                    "type": "function_call",
-                    "id": "call_42",
-                    "name": "lookup_payment",
-                    "arguments": {"payment_id": "pay_123"},
-                }
-                return httpx.Response(
-                    200, json={"status": "requires_action", "steps": [step]}
-                )
+                return _payment_call_response(model_class)
 
             if len(requests) == 2:
                 elapsed += 12
@@ -442,19 +424,7 @@ def test_provider_retries_connection_failures(
         if not recover:
             return last
 
-        if model_class is AsyncOpenAIModel:
-            answer = {
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": "Payment is paid."}],
-            }
-            return httpx.Response(200, json={"status": "completed", "output": [answer]})
-        step = {
-            "type": "model_output",
-            "content": [{"type": "text", "text": "Payment is paid."}],
-        }
-        return httpx.Response(200, json={"status": "completed", "steps": [step]})
+        return _paid_response(model_class)
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -478,3 +448,98 @@ def test_provider_retries_connection_failures(
     assert len(requests) == 3
     assert requests[0].content == requests[1].content == requests[2].content
     assert wait.await_args_list == [call(0.25), call(0.25)]
+
+
+def _payment_call_response(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel],
+) -> httpx.Response:
+    if model_class is AsyncOpenAIModel:
+        tool_call = {
+            "type": "function_call",
+            "call_id": "call_42",
+            "name": "lookup_payment",
+            "arguments": '{"payment_id": "pay_123"}',
+        }
+        return httpx.Response(200, json={"status": "completed", "output": [tool_call]})
+    step = {
+        "type": "function_call",
+        "id": "call_42",
+        "name": "lookup_payment",
+        "arguments": {"payment_id": "pay_123"},
+    }
+    return httpx.Response(200, json={"status": "requires_action", "steps": [step]})
+
+
+def _paid_response(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel],
+) -> httpx.Response:
+    if model_class is AsyncOpenAIModel:
+        answer = {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Payment is paid."}],
+        }
+        return httpx.Response(200, json={"status": "completed", "output": [answer]})
+    reply = {
+        "type": "model_output",
+        "content": [{"type": "text", "text": "Payment is paid."}],
+    }
+    return httpx.Response(200, json={"status": "completed", "steps": [reply]})
+
+
+@pytest.mark.parametrize("model_class", [AsyncOpenAIModel, AsyncGeminiModel])
+@pytest.mark.parametrize("tool_fails", [False, True], ids=["per-request", "tool-error"])
+def test_retries_apply_only_to_model_requests(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel], tool_fails: bool
+) -> None:
+    bodies: list[bytes] = []
+    lookups: list[str] = []
+    failure = httpx.ConnectError("Payment service unavailable")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        if tool_fails:
+            assert len(bodies) == 1
+            return _payment_call_response(model_class)
+        if len(bodies) in (1, 3):
+            return httpx.Response(503, headers={"Retry-After": "1"})
+        if len(bodies) == 2:
+            return _payment_call_response(model_class)
+        assert len(bodies) == 4
+        return _paid_response(model_class)
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = model_class("test", api_key="dummy", client=client, max_retries=1)
+            agent = AsyncAgent(model)
+
+            @agent.tool
+            async def lookup_payment(payment_id: str) -> str:
+                lookups.append(payment_id)
+                if tool_fails:
+                    raise failure
+                return "paid"
+
+            if tool_fails:
+                with pytest.raises(httpx.ConnectError) as raised:
+                    await agent.run("Check pay_123", max_tool_calls=1)
+                assert raised.value is failure
+            else:
+                result = await agent.run("Check pay_123", max_tool_calls=1)
+                assert result.output == "Payment is paid."
+
+    with patch.object(_retry, "sleep") as wait:
+        asyncio.run(scenario())
+
+    assert lookups == ["pay_123"]
+    if tool_fails:
+        assert len(bodies) == 1
+        wait.assert_not_awaited()
+    else:
+        assert len(bodies) == 4
+        assert bodies[0] == bodies[1]
+        assert bodies[2] == bodies[3]
+        assert b"paid" not in bodies[0]
+        assert b"paid" in bodies[2]
+        assert wait.await_args_list == [call(1.0), call(1.0)]
