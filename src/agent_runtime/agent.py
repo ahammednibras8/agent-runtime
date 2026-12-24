@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from agent_runtime.errors import ToolCallLimitError
 from agent_runtime.messages import (
     ConversationItem,
     Message,
@@ -155,8 +156,9 @@ class Agent(_ToolRegistry):
     ) -> RunResult:
         """Run until the model answers, allowing up to max_tool_calls executions.
 
-        A further tool request raises RuntimeError before execution. Tool errors
-        propagate without retrying, even if the tool already had side effects.
+        A further tool request raises ToolCallLimitError before execution.
+        Tool errors propagate without retrying, even if the tool already had
+        side effects.
         """
         if type(max_tool_calls) is not int or max_tool_calls < 0:
             raise ValueError("max_tool_calls must be a non-negative integer")
@@ -173,7 +175,7 @@ class Agent(_ToolRegistry):
 
             if isinstance(response, ToolCall):
                 if tool_calls >= max_tool_calls:
-                    raise RuntimeError("Maximum tool calls exceeded")
+                    raise ToolCallLimitError("Maximum tool calls exceeded")
 
                 result = self.execute_tool(response.name, response.arguments)
                 tool_calls += 1
@@ -290,7 +292,7 @@ class AsyncAgent(_ToolRegistry):
                 return _finish_run(inputs, response)
 
             if tool_calls >= max_tool_calls:
-                raise RuntimeError("Maximum tool calls exceeded")
+                raise ToolCallLimitError("Maximum tool calls exceeded")
 
             result = await self.execute_tool(response.name, response.arguments)
             tool_calls += 1

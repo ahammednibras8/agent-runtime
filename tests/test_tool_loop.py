@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from agent_runtime import Agent
+from agent_runtime import Agent, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.models import MockModel
 
@@ -77,9 +77,11 @@ def test_tool_limit_blocks_extra_calls(limit: int) -> None:
         count += 1
         return count
 
-    with pytest.raises(RuntimeError, match="Maximum tool calls exceeded"):
+    with pytest.raises(RuntimeError) as raised:
         agent.run("Keep counting", max_tool_calls=limit)
 
+    assert isinstance(raised.value, ToolCallLimitError)
+    assert str(raised.value) == "Maximum tool calls exceeded"
     assert count == limit
     assert model.requests == limit + 1
 
