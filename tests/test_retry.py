@@ -382,3 +382,99 @@ def test_interrupted_backoff_releases_slot(
             assert lookups == ["pay_123"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("model_class", [AsyncOpenAIModel, AsyncGeminiModel])
+@pytest.mark.parametrize("failure", ["401", "read-timeout", "invalid-json"])
+def test_provider_stops_immediately(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel], failure: str
+) -> None:
+    requests: list[httpx.Request] = []
+    timeout = httpx.ReadTimeout("No reply")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if failure == "401":
+            return httpx.Response(401, headers={"Retry-After": "10"})
+        if failure == "read-timeout":
+            raise timeout
+        return httpx.Response(200, content=b"not JSON")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = model_class("test", api_key="dummy", client=client, max_retries=2)
+            agent = AsyncAgent(model)
+
+            if failure == "401":
+                with pytest.raises(httpx.HTTPStatusError) as raised:
+                    await agent.run("Check pay_123")
+                assert raised.value.response.status_code == 401
+            elif failure == "read-timeout":
+                with pytest.raises(httpx.ReadTimeout) as timed_out:
+                    await agent.run("Check pay_123")
+                assert timed_out.value is timeout
+            else:
+                with pytest.raises(ValueError, match="invalid JSON"):
+                    await agent.run("Check pay_123")
+
+    with patch.object(_retry, "sleep") as wait:
+        asyncio.run(scenario())
+
+    assert len(requests) == 1
+    wait.assert_not_awaited()
+
+
+@pytest.mark.parametrize("model_class", [AsyncOpenAIModel, AsyncGeminiModel])
+@pytest.mark.parametrize("recover", [True, False], ids=["recover", "exhaust"])
+def test_provider_retries_connection_failures(
+    model_class: type[AsyncOpenAIModel | AsyncGeminiModel], recover: bool
+) -> None:
+    requests: list[httpx.Request] = []
+    last = httpx.Response(503, headers={"Retry-After": "10"})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ConnectError("Connection refused")
+        if len(requests) == 2:
+            raise httpx.ConnectTimeout("Timed out connecting")
+        assert len(requests) == 3
+        if not recover:
+            return last
+
+        if model_class is AsyncOpenAIModel:
+            answer = {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Payment is paid."}],
+            }
+            return httpx.Response(200, json={"status": "completed", "output": [answer]})
+        step = {
+            "type": "model_output",
+            "content": [{"type": "text", "text": "Payment is paid."}],
+        }
+        return httpx.Response(200, json={"status": "completed", "steps": [step]})
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = model_class("test", api_key="dummy", client=client, max_retries=2)
+            agent = AsyncAgent(model)
+
+            if recover:
+                result = await agent.run("Check pay_123")
+                assert result.output == "Payment is paid."
+            else:
+                with pytest.raises(httpx.HTTPStatusError) as raised:
+                    await agent.run("Check pay_123")
+                assert raised.value.response is last
+
+    with (
+        patch.object(_retry, "uniform", return_value=0.25),
+        patch.object(_retry, "sleep") as wait,
+    ):
+        asyncio.run(scenario())
+
+    assert len(requests) == 3
+    assert requests[0].content == requests[1].content == requests[2].content
+    assert wait.await_args_list == [call(0.25), call(0.25)]
