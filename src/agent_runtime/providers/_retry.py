@@ -1,5 +1,7 @@
 import math
 import re
+from asyncio import sleep
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from random import uniform
@@ -88,3 +90,24 @@ def retry_delay(error: httpx.HTTPError, *, retries_used: int, now: datetime) -> 
             return delay
 
     return backoff_delay(retries_used)
+
+
+async def retry_model_request[T](
+    send_once: Callable[[], Awaitable[T]],
+    *,
+    max_retries: int,
+) -> T:
+    """Retry one model request within the caller's existing deadline."""
+    retries_used = 0
+
+    while True:
+        try:
+            return await send_once()
+        except httpx.HTTPError as error:
+            if retries_used >= max_retries or not is_retryable(error):
+                raise
+
+            delay = retry_delay(error, retries_used=retries_used, now=datetime.now(UTC))
+
+        await sleep(delay)
+        retries_used += 1

@@ -1,6 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 import pytest
@@ -211,3 +211,61 @@ def test_retry_delay_for_connection_failure(
 
     assert delay == 0.3
     backoff.assert_called_once_with(2)
+
+
+def test_retry_model_request_succeeds_after_two_retries() -> None:
+    send_once = AsyncMock(
+        side_effect=[
+            _unavailable_error({"Retry-After": "10"}),
+            httpx.ConnectError("Connection refused"),
+            "Payment is paid.",
+        ]
+    )
+
+    with (
+        patch.object(_retry, "uniform", return_value=0.25) as draw,
+        patch.object(_retry, "sleep") as wait,
+    ):
+        answer = asyncio.run(_retry.retry_model_request(send_once, max_retries=2))
+
+    assert answer == "Payment is paid."
+    assert send_once.await_count == 3
+    assert wait.await_args_list == [call(10.0), call(0.25)]
+    draw.assert_called_once_with(0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("error", "max_retries"),
+    [
+        (_unavailable_error({}), 0),
+        (httpx.ReadTimeout("No reply"), 2),
+        (ValueError("Invalid model response"), 2),
+    ],
+    ids=["disabled", "read-timeout", "invalid-response"],
+)
+def test_retry_model_request_stops_immediately(
+    error: Exception, max_retries: int
+) -> None:
+    send_once = AsyncMock(side_effect=[error])
+
+    with patch.object(_retry, "sleep") as wait:
+        with pytest.raises(type(error)) as raised:
+            asyncio.run(_retry.retry_model_request(send_once, max_retries=max_retries))
+
+    assert raised.value is error
+    send_once.assert_awaited_once_with()
+    wait.assert_not_awaited()
+
+
+def test_retry_model_request_raises_last_failure() -> None:
+    first = _unavailable_error({"Retry-After": "10"})
+    last = _unavailable_error({"Retry-After": "20"})
+    send_once = AsyncMock(side_effect=[first, last])
+
+    with patch.object(_retry, "sleep") as wait:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            asyncio.run(_retry.retry_model_request(send_once, max_retries=1))
+
+    assert raised.value is last
+    assert send_once.await_count == 2
+    wait.assert_awaited_once_with(10.0)
