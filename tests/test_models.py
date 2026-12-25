@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from agent_runtime.messages import Message, Role
-from agent_runtime.models import AsyncModel, MockModel, Model
+from agent_runtime.models import AsyncModel, MockModel, Model, StreamingMockModel
 
 
 @pytest.mark.parametrize("response", ["Hello", "", "   ", " hello\n"])
@@ -64,3 +64,21 @@ def test_mock_records_request_when_awaited() -> None:
 
     assert model.requests == [(user,)]
     assert reply == Message(role=Role.ASSISTANT, content="Billing")
+
+
+def test_streaming_mock_yields_exact_pieces_in_one_request() -> None:
+    async def scenario() -> None:
+        model = StreamingMockModel("Payment ", "is paid.")
+        user = Message(Role.USER, "Is payment pay_123 paid?")
+        stream = model.stream_async([user])
+        assert model.requests == []
+
+        first = await anext(stream)
+        assert first == "Payment "
+        second = await anext(stream)
+        assert second == "is paid."
+        assert await anext(stream, None) is None
+        assert first + second == "Payment is paid."
+        assert model.requests == [(user,)]
+
+    asyncio.run(scenario())
