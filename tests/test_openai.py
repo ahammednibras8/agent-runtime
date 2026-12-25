@@ -6,9 +6,10 @@ import httpx
 import pytest
 
 from agent_runtime import Agent, AsyncAgent, RunResult
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.providers import _retry
 from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
+from agent_runtime.usage import TokenUsage
 
 
 def test_request_translation_and_authentication_failure() -> None:
@@ -582,8 +583,16 @@ def test_async_openai_payment_lookup(
         if fail_follow_up and len(requests) == 2:
             return httpx.Response(503, headers={"Retry-After": "10"})
 
-        items = [*reasoning, call] if len(requests) == 1 else [answer]
-        return httpx.Response(200, json={"status": "completed", "output": items})
+        if len(requests) == 1:
+            items = [*reasoning, call]
+            usage = {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110}
+        else:
+            items = [answer]
+            usage = {"input_tokens": 150, "output_tokens": 5, "total_tokens": 155}
+
+        return httpx.Response(
+            200, json={"status": "completed", "output": items, "usage": usage}
+        )
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -602,6 +611,11 @@ def test_async_openai_payment_lookup(
 
             result = await agent.run("Is pay_123 paid?", max_tool_calls=1)
             assert result.output == "Payment is paid."
+            _, lookup, _, reply = result.messages
+            assert isinstance(lookup, ToolCall)
+            assert isinstance(reply, Message)
+            assert lookup.usage == TokenUsage(100, 10, 110)
+            assert reply.usage == TokenUsage(150, 5, 155)
 
     with patch.object(_retry, "sleep") as wait:
         asyncio.run(scenario())
