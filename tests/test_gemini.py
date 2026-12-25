@@ -6,9 +6,10 @@ import httpx
 import pytest
 
 from agent_runtime import Agent, AsyncAgent, RunResult
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.providers import _retry
 from agent_runtime.providers.gemini import AsyncGeminiModel, GeminiModel
+from agent_runtime.usage import TokenUsage
 
 
 def test_request_translation_and_authentication_failure() -> None:
@@ -191,13 +192,34 @@ def test_async_gemini_payment_lookup(thought_count: int, fail_follow_up: bool) -
         requests.append(request)
         if len(requests) == 1:
             return httpx.Response(
-                200, json={"status": "requires_action", "steps": [*thoughts, call]}
+                200,
+                json={
+                    "status": "requires_action",
+                    "steps": [*thoughts, call],
+                    "usage": {
+                        "total_input_tokens": 100,
+                        "total_output_tokens": 10,
+                        "total_tokens": 110,
+                    },
+                },
             )
         if fail_follow_up and len(requests) == 2:
             return httpx.Response(503, headers={"Retry-After": "10"})
 
         answer = _model_output({"type": "text", "text": "Payment is paid."})
-        return httpx.Response(200, json={"status": "completed", "steps": [answer]})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "steps": [answer],
+                "usage": {
+                    "total_input_tokens": 150,
+                    "total_output_tokens": 5,
+                    "total_thought_tokens": 7,
+                    "total_tokens": 162,
+                },
+            },
+        )
 
     async def scenario() -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -216,6 +238,11 @@ def test_async_gemini_payment_lookup(thought_count: int, fail_follow_up: bool) -
 
             result = await agent.run(prompt, max_tool_calls=1)
             assert result.output == "Payment is paid."
+            _, lookup, _, reply = result.messages
+            assert isinstance(lookup, ToolCall)
+            assert isinstance(reply, Message)
+            assert lookup.usage == TokenUsage(100, 10, 110)
+            assert reply.usage == TokenUsage(150, 5, 162)
             assert not client.is_closed
 
     with patch.object(_retry, "sleep") as wait:
