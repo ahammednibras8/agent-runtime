@@ -1,6 +1,6 @@
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 
 import httpx
@@ -8,6 +8,7 @@ import httpx
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.providers._json import decode_json
 from agent_runtime.providers._retry import retry_model_request, validate_max_retries
+from agent_runtime.providers._usage import read_usage
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,21 @@ def _parse_function_call(item: dict[str, object]) -> ToolCall:
 
 def _parse_response(payload: object) -> Message | ToolCall:
     body = _require_object(payload, "OpenAI response")
+    reply = _parse_output(body)
+    raw_usage = body.get("usage")
+    if not isinstance(raw_usage, dict):
+        return reply
+
+    counts = cast(dict[str, object], raw_usage)
+    usage = read_usage(
+        input_tokens=counts.get("input_tokens"),
+        output_tokens=counts.get("output_tokens"),
+        total_tokens=counts.get("total_tokens"),
+    )
+    return replace(reply, usage=usage)
+
+
+def _parse_output(body: dict[str, object]) -> Message | ToolCall:
     status = body.get("status")
     if status in ("incomplete", "failed"):
         raise ValueError(f"OpenAI response is {status}")
