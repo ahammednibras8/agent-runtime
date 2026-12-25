@@ -243,6 +243,7 @@ def test_async_gemini_payment_lookup(thought_count: int, fail_follow_up: bool) -
             assert isinstance(reply, Message)
             assert lookup.usage == TokenUsage(100, 10, 110)
             assert reply.usage == TokenUsage(150, 5, 162)
+            assert result.usage == TokenUsage(250, 15, 272)
             assert not client.is_closed
 
     with patch.object(_retry, "sleep") as wait:

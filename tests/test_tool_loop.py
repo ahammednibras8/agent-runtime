@@ -5,6 +5,7 @@ import pytest
 from agent_runtime import Agent, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.models import MockModel
+from agent_runtime.usage import TokenUsage
 
 
 class DoublingModel:
@@ -169,3 +170,34 @@ def test_shared_model_keeps_agent_tools_separate() -> None:
         {"read_project_readme": docs.tool_schema("read_project_readme")},
         {"read_changelog": releases.tool_schema("read_changelog")},
     ]
+
+
+def test_payment_usage_counts_only_new_replies() -> None:
+    lookup = ToolCall(
+        "call_1",
+        "lookup_payment",
+        {"payment_id": "pay_123"},
+        usage=TokenUsage(100, 10, 110),
+    )
+    answer = Message(Role.ASSISTANT, "Payment is paid.", usage=TokenUsage(150, 5, 155))
+    follow_up = Message(Role.ASSISTANT, "pay_123", usage=TokenUsage(180, 3, 183))
+    replies = iter((lookup, answer, follow_up))
+    requests: list[tuple[ConversationItem, ...]] = []
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+            requests.append(tuple(messages))
+            return next(replies)
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> str:
+        return {"pay_123": "paid"}[payment_id]
+
+    first = agent.run("Is pay_123 paid?", max_tool_calls=1)
+    assert first.usage == TokenUsage(250, 15, 265)
+
+    second = agent.run("Which payment?", message_history=first.messages)
+    assert requests[2] == first.messages + (Message(Role.USER, "Which payment?"),)
+    assert second.usage == TokenUsage(180, 3, 183)
