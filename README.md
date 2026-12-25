@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run). The v0.2.0 release wheel does not include token usage, these async APIs or the new [execution errors](#handle-execution-limits).
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -293,12 +293,13 @@ PY
 
 ### Run an async tool loop offline
 
-Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model requests a lookup for the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Both token reports are simulated.
+Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model requests a lookup for the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Both token reports are simulated. The [cost estimate](#estimate-the-cost-of-a-run) uses fictional rates of $2 per million input tokens and $8 per million output tokens.
 
 ```bash
 uv run --offline --locked python - <<'PY'
 import asyncio
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 
 from agent_runtime import AsyncAgent
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
@@ -347,6 +348,11 @@ async def main() -> None:
     print(len(model.requests), calls)  # 2 ['pay_123']
     print(result.messages[2])  # ToolResult(call_id='call_1', result='paid')
     print(result.usage)  # TokenUsage(input_tokens=250, output_tokens=15, total_tokens=265)
+    estimate = result.usage.estimate_cost(
+        input_per_million=Decimal("2"),
+        output_per_million=Decimal("8"),
+    )
+    print(estimate)  # 0.00062
 
 
 asyncio.run(main())
@@ -356,7 +362,7 @@ PY
 `PaymentModel` inherits `generate_async` from `MockModel` and adds `generate_with_tools_async` to implement `agent_runtime.models.AsyncToolAwareModel`. With tools registered, the runner sends the model their names and input schemas. It validates each requested call, awaits the tool, and appends the call and its result with the same ID before asking the model again.
 
 - Register an `async def` coroutine function with `@agent.tool`. Registration rejects regular functions, generators and async generators with `TypeError`. Use nonblocking I/O inside the coroutine so other tasks can run while it waits.
-- For a direct lookup, replace the run and print lines in `main()` with `print(await agent.execute_tool("lookup_payment", {"payment_id": "pay_123"}))`. This prints `paid` without calling the model. Both agents use the same [input schemas and strict argument validation](#register-validate-and-execute-tools).
+- For a direct lookup, replace everything from `result = await agent.run(...)` through `print(estimate)` in `main()` with `print(await agent.execute_tool("lookup_payment", {"payment_id": "pay_123"}))`. This prints `paid` without calling the model. Both agents use the same [input schemas and strict argument validation](#register-validate-and-execute-tools).
 - Within each run, tools execute one at a time. The [same execution limit](#run-a-tool-loop-offline) applies to both agents. Here the model can answer after one lookup. Another tool request raises [`ToolCallLimitError`](#handle-execution-limits) before a second lookup starts.
 - Tool failures and cancellation propagate to the caller. The runner stops without retrying or making another model request. Cancellation cannot undo a side effect that already occurred.
 
@@ -382,6 +388,16 @@ The OpenAI Responses and Gemini Interactions adapters read each count separately
 - **History.** Each run counts only its new model replies. If you pass `message_history`, the provider can count that text in the new request's input. The SDK never adds the old replies' reports again. Concurrent runs keep separate totals.
 - **Retries.** A follow-up that returns HTTP 503 and then succeeds contributes the successful reply once. The SDK cannot tell whether the provider charged for a failed attempt.
 
+### Estimate the cost of a run
+
+The [offline payment example](#run-an-async-tool-loop-offline) uses 250 input tokens and 15 output tokens across two replies. At the fictional rates above, the input costs $0.00050 and the output costs $0.00012. The estimate is **$0.00062**. Rounding to cents would display $0.00.
+
+After either agent finishes, pass `input_per_million` and `output_per_million` to `result.usage.estimate_cost` as `Decimal` amounts in the same currency. Zero is valid. Negative or non-finite rates raise `ValueError`. The method uses the counts already on the result and makes no network requests.
+
+The method returns a `Decimal` when the input and output counts are known, even if the total is missing. It returns `None` if either count is missing or if the reported total differs from their sum. For example, the [simulated Gemini payment](tests/test_gemini.py) reports 272 tokens. The two rates cover only 265, leaving seven thought tokens without a price.
+
+Actual charges can differ because of cache discounts, separate reasoning rates, tiered pricing or unreported charges for failed attempts.
+
 ### Set a deadline for an entire run
 
 In the [offline payment example](#run-an-async-tool-loop-offline), `timeout=30` gives the ticket 30 seconds in total. If it waits 8 seconds for a [concurrency slot](#limit-concurrent-runs), spends 5 seconds on the first model request and 10 seconds on the lookup, the follow-up request has 7 seconds left.
@@ -404,7 +420,7 @@ Suppose the payment lookup raises `TimeoutError` five seconds into a 30-second r
 
 Catch the specific exceptions first. Python uses the first matching handler. Existing `except TimeoutError` handlers also catch `RunTimeoutError`, and `except RuntimeError` handlers also catch `ToolCallLimitError`.
 
-In the [offline payment example](#run-an-async-tool-loop-offline), update the `agent_runtime` import as shown below. Add `show_payment_status()` above `main()`. Inside `main()`, replace the call to `agent.run()` and the three print statements with `await show_payment_status(agent)`.
+In the [offline payment example](#run-an-async-tool-loop-offline), update the `agent_runtime` import as shown below. Add `show_payment_status()` above `main()`. Inside `main()`, replace everything from `result = await agent.run(...)` through `print(estimate)` with `await show_payment_status(agent)`.
 
 ```python
 from agent_runtime import AsyncAgent, RunTimeoutError, ToolCallLimitError
