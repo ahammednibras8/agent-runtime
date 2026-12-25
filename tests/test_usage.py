@@ -1,3 +1,6 @@
+import pytest
+
+from agent_runtime.providers._usage import read_usage
 from agent_runtime.usage import TokenUsage
 
 
@@ -34,3 +37,18 @@ def test_reported_zero_counts_are_known() -> None:
     answer = TokenUsage(0, 0, 0)
 
     assert lookup.add(answer) == TokenUsage(100, 10, 110)
+
+
+@pytest.mark.parametrize("value", [True, False, -1, 5.0, "5", None, [], {}])
+def test_unusable_output_count_keeps_other_payment_counts(value: object) -> None:
+    lookup = TokenUsage(100, 10, 110)
+    answer = read_usage(input_tokens=150, output_tokens=value, total_tokens=155)
+
+    assert answer == TokenUsage(150, None, 155)
+    assert lookup.add(answer) == TokenUsage(250, None, 265)
+
+
+def test_read_usage_preserves_zero_and_independent_total() -> None:
+    answer = read_usage(input_tokens=150, output_tokens=0, total_tokens=157)
+
+    assert answer == TokenUsage(150, 0, 157)
