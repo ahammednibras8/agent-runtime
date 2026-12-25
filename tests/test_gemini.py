@@ -1,5 +1,6 @@
 import asyncio
 import json
+from decimal import Decimal
 from unittest.mock import patch
 
 import httpx
@@ -244,6 +245,11 @@ def test_async_gemini_payment_lookup(thought_count: int, fail_follow_up: bool) -
             assert lookup.usage == TokenUsage(100, 10, 110)
             assert reply.usage == TokenUsage(150, 5, 162)
             assert result.usage == TokenUsage(250, 15, 272)
+            estimate = result.usage.estimate_cost(
+                input_per_million=Decimal("2"),
+                output_per_million=Decimal("8"),
+            )
+            assert estimate is None
             assert not client.is_closed
 
     with patch.object(_retry, "sleep") as wait:
