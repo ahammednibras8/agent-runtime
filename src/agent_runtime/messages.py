@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
+
+from agent_runtime.usage import TokenUsage
 
 
 class Role(StrEnum):
@@ -16,6 +18,9 @@ class Message:
 
     role: Role
     content: str
+    usage: TokenUsage | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,9 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict[str, object]
+    usage: TokenUsage | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
