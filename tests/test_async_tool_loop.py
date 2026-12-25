@@ -6,6 +6,7 @@ import pytest
 
 from agent_runtime import AsyncAgent, RunTimeoutError, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.usage import TokenUsage
 
 
 class ScriptedModel:
@@ -77,6 +78,55 @@ def test_other_task_can_progress_while_payment_lookup_waits() -> None:
         tool_result = ToolResult("call_1", "paid")
         assert model.requests == [(user,), (user, call, tool_result)]
         assert result.output == reply.content
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_concurrent_payment_runs_keep_usage_separate() -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[str] = []
+        first = Message(Role.USER, "Is pay_123 paid?")
+        second = Message(Role.USER, "Which payment ID did I give you?")
+        history = (
+            Message(Role.USER, "My payment ID is pay_123."),
+            Message(Role.ASSISTANT, "Got it.", usage=TokenUsage(10, 2, 12)),
+        )
+        call = ToolCall(
+            "call_1",
+            "lookup_payment",
+            {"payment_id": "pay_123"},
+            usage=TokenUsage(100, 10, 110),
+        )
+        id_reply = Message(Role.ASSISTANT, "pay_123", usage=TokenUsage(20, 3, 23))
+        answer = Message(Role.ASSISTANT, "Paid.", usage=TokenUsage(150, 5, 155))
+        model = ScriptedModel(call, id_reply, answer)
+        agent = AsyncAgent(model)
+
+        @agent.tool
+        async def lookup_payment(payment_id: str) -> str:
+            calls.append(payment_id)
+            started.set()
+            await release.wait()
+            return "paid"
+
+        pending = asyncio.create_task(agent.run(first.content, max_tool_calls=1))
+        await started.wait()
+        other = await agent.run(second.content, message_history=history)
+        assert not pending.done()
+
+        release.set()
+        payment = await pending
+
+        assert calls == ["pay_123"]
+        assert model.requests == [
+            (first,),
+            (*history, second),
+            (first, call, ToolResult("call_1", "paid")),
+        ]
+        assert payment.usage == TokenUsage(250, 15, 265)
+        assert other.usage == TokenUsage(20, 3, 23)
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
