@@ -61,6 +61,15 @@ class AsyncModel(Protocol):
 
 
 @runtime_checkable
+class AsyncStreamingModel(AsyncModel, Protocol):
+    """Support text streaming alongside normal async replies."""
+
+    def stream_async(
+        self, messages: Sequence[ConversationItem]
+    ) -> AsyncGenerator[str]: ...
+
+
+@runtime_checkable
 class ToolAwareModel(Model, Protocol):
     """Accept tool names and input schemas for one model request."""
 
