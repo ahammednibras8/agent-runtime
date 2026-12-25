@@ -1,7 +1,8 @@
 import asyncio
 import inspect
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -14,7 +15,13 @@ from agent_runtime.messages import (
     ToolCall,
     ToolResult,
 )
-from agent_runtime.models import AsyncModel, AsyncToolAwareModel, Model, ToolAwareModel
+from agent_runtime.models import (
+    AsyncModel,
+    AsyncStreamingModel,
+    AsyncToolAwareModel,
+    Model,
+    ToolAwareModel,
+)
 from agent_runtime.providers._json import decode_json
 from agent_runtime.usage import TokenUsage
 
@@ -259,6 +266,23 @@ class AsyncAgent(_ToolRegistry):
             raise TypeError(f"Tool {name!r} must be a coroutine function")
 
         return await func(**validated)
+
+    async def stream(
+        self,
+        prompt: str,
+        *,
+        message_history: Sequence[ConversationItem] | None = None,
+    ) -> AsyncGenerator[str]:
+        """Yield text pieces from one model request."""
+        model = self._model
+        if not isinstance(model, AsyncStreamingModel):
+            raise RuntimeError("This model does not support text streaming")
+
+        inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
+        slot = self._semaphore if self._semaphore is not None else nullcontext()
+        async with slot, aclosing(model.stream_async(inputs)) as stream:
+            async for piece in stream:
+                yield piece
 
     async def run(
         self,

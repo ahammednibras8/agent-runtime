@@ -7,7 +7,7 @@ import pytest
 
 from agent_runtime import Agent, AsyncAgent, RunResult, RunTimeoutError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
-from agent_runtime.models import MockModel
+from agent_runtime.models import MockModel, StreamingMockModel
 
 
 class StubAsyncModel:
@@ -360,7 +360,9 @@ def test_async_run_rejects_invalid_timeout(timeout: object) -> None:
     agent = AsyncAgent(model)
 
     with pytest.raises(ValueError, match="timeout"):
-        asyncio.run(agent.run("Paid?", timeout=timeout))  # pyright: ignore[reportArgumentType]
+        asyncio.run(
+            agent.run("Paid?", timeout=timeout)  # pyright: ignore[reportArgumentType]
+        )
 
     assert model.requests == []
 
@@ -374,3 +376,34 @@ def test_async_run_accepts_largest_finite_timeout() -> None:
 
     assert result.output == "Paid"
     assert model.requests == [(user,)]
+
+
+def test_stream_preserves_text_and_history() -> None:
+    async def scenario() -> None:
+        model = StreamingMockModel("Payment ", "is paid.")
+        system = Message(Role.SYSTEM, "Answer payment questions.")
+        previous = Message(Role.USER, "My payment ID is pay_123.")
+        user = Message(Role.USER, "Is it paid?")
+        agent = AsyncAgent(model, system_prompt=system.content)
+
+        pieces: list[str] = []
+        async for piece in agent.stream(user.content, message_history=[previous]):
+            pieces.append(piece)
+
+        assert pieces == ["Payment ", "is paid."]
+        assert model.requests == [(system, previous, user)]
+
+    asyncio.run(scenario())
+
+
+def test_stream_rejects_unsupported_model_before_request() -> None:
+    async def scenario() -> None:
+        model = MockModel("Payment is paid.")
+        agent = AsyncAgent(model)
+
+        with pytest.raises(RuntimeError, match="does not support text streaming"):
+            await anext(agent.stream("Is payment pay_123 paid?"))
+
+        assert model.requests == []
+
+    asyncio.run(scenario())
