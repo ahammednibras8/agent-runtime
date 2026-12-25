@@ -616,6 +616,7 @@ def test_async_openai_payment_lookup(
             assert isinstance(reply, Message)
             assert lookup.usage == TokenUsage(100, 10, 110)
             assert reply.usage == TokenUsage(150, 5, 155)
+            assert result.usage == TokenUsage(250, 15, 265)
 
     with patch.object(_retry, "sleep") as wait:
         asyncio.run(scenario())

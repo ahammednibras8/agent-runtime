@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -16,6 +16,9 @@ from agent_runtime.messages import (
 )
 from agent_runtime.models import AsyncModel, AsyncToolAwareModel, Model, ToolAwareModel
 from agent_runtime.providers._json import decode_json
+from agent_runtime.usage import TokenUsage
+
+_UNKNOWN_USAGE = TokenUsage(None, None, None)
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class RunResult:
 
     output: str
     messages: tuple[ConversationItem, ...]
+    usage: TokenUsage = field(default=_UNKNOWN_USAGE, kw_only=True)
 
     def parse_output[T: BaseModel](self, output_type: type[T]) -> T:
         """Validate the final reply against a Pydantic model."""
@@ -52,15 +56,27 @@ def _prepare_inputs(
     return history + (Message(role=Role.USER, content=prompt),)
 
 
-def _finish_run(inputs: tuple[ConversationItem, ...], response: Message) -> RunResult:
-    """Validate the assistant reply and append it to the transcript."""
+def _finish_run(
+    inputs: tuple[ConversationItem, ...],
+    response: Message,
+    *,
+    first_reply: int,
+) -> RunResult:
+    """Count only model replies generated during this run."""
     if response.role is not Role.ASSISTANT:
         raise ValueError(f"Expected an assistant reply, got {response.role!r}")
 
-    return RunResult(
-        output=response.content,
-        messages=inputs + (response,),
-    )
+    messages = inputs + (response,)
+    usage = TokenUsage(0, 0, 0)
+    for item in messages[first_reply:]:
+        if isinstance(item, ToolResult):
+            continue
+        if item.usage is None:
+            usage = _UNKNOWN_USAGE
+            break
+        usage = usage.add(item.usage)
+
+    return RunResult(output=response.content, messages=messages, usage=usage)
 
 
 class _ToolRegistry:
@@ -164,6 +180,7 @@ class Agent(_ToolRegistry):
             raise ValueError("max_tool_calls must be a non-negative integer")
 
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
+        first_reply = len(inputs)
         tool_calls = 0
 
         while True:
@@ -188,7 +205,7 @@ class Agent(_ToolRegistry):
                 inputs = inputs + (response, tool_result)
                 continue
 
-            return _finish_run(inputs, response)
+            return _finish_run(inputs, response, first_reply=first_reply)
 
     def execute_tool(self, name: str, arguments: dict[str, object]) -> object:
         """Validate arguments and execute a registered tool once."""
@@ -289,19 +306,20 @@ class AsyncAgent(_ToolRegistry):
         max_tool_calls: int,
     ) -> RunResult:
         model = self._model
+        first_reply = len(inputs)
 
         if not self._tools or not isinstance(model, AsyncToolAwareModel):
             response = await model.generate_async(inputs)
             if isinstance(response, ToolCall):
                 raise RuntimeError("This model request does not support tool calls")
-            return _finish_run(inputs, response)
+            return _finish_run(inputs, response, first_reply=first_reply)
 
         tool_calls = 0
         while True:
             tools = {name: self.tool_schema(name) for name in self._tools}
             response = await model.generate_with_tools_async(inputs, tools=tools)
             if isinstance(response, Message):
-                return _finish_run(inputs, response)
+                return _finish_run(inputs, response, first_reply=first_reply)
 
             if tool_calls >= max_tool_calls:
                 raise ToolCallLimitError("Maximum tool calls exceeded")
