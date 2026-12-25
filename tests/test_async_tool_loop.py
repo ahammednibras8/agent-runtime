@@ -131,6 +131,58 @@ def test_concurrent_payment_runs_keep_usage_separate() -> None:
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
 
 
+@pytest.mark.parametrize(
+    ("lookup_usage", "answer_usage", "expected"),
+    [
+        (None, None, TokenUsage(None, None, None)),
+        (None, TokenUsage(150, 5, 155), TokenUsage(None, None, None)),
+        (TokenUsage(100, 10, 110), None, TokenUsage(None, None, None)),
+        (
+            TokenUsage(100, 10, 110),
+            TokenUsage(150, None, 155),
+            TokenUsage(250, None, 265),
+        ),
+        (TokenUsage(100, 10, None), TokenUsage(150, 5, 155), TokenUsage(250, 15, None)),
+        (TokenUsage(0, 0, 0), TokenUsage(0, 0, 0), TokenUsage(0, 0, 0)),
+    ],
+    ids=[
+        "no-reports",
+        "missing-lookup",
+        "missing-answer",
+        "missing-output",
+        "missing-total",
+        "reported-zeros",
+    ],
+)
+def test_payment_usage_with_incomplete_or_zero_reports(
+    lookup_usage: TokenUsage | None,
+    answer_usage: TokenUsage | None,
+    expected: TokenUsage,
+) -> None:
+    call = ToolCall(
+        "call_id",
+        "lookup_payment",
+        {"payment_id": "pay_123"},
+        usage=lookup_usage,
+    )
+    answer = Message(Role.ASSISTANT, "Payment is paid.", usage=answer_usage)
+    model = ScriptedModel(call, answer)
+    agent = AsyncAgent(model)
+    calls: list[str] = []
+
+    @agent.tool
+    async def lookup_payment(payment_id: str) -> str:
+        calls.append(payment_id)
+        return {"pay_123": "paid"}[payment_id]
+
+    result = asyncio.run(agent.run("Is pay_123 paid?", max_tool_calls=1))
+
+    assert calls == ["pay_123"]
+    assert len(model.requests) == 2
+    assert result.output == "Payment is paid."
+    assert result.usage == expected
+
+
 @pytest.mark.parametrize("limit", [0, 1, 2])
 def test_async_run_blocks_lookups_beyond_limit(limit: int) -> None:
     model = ScriptedModel(
