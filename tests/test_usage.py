@@ -13,3 +13,24 @@ def test_payment_usage_preserves_reported_totals() -> None:
     answer = TokenUsage(input_tokens=150, output_tokens=5, total_tokens=162)
 
     assert lookup.add(answer) == TokenUsage(250, 15, 272)
+
+
+def test_missing_output_only_affects_output() -> None:
+    lookup = TokenUsage(100, 10, 110)
+    answer = TokenUsage(150, None, 155)
+
+    assert lookup.add(answer) == TokenUsage(250, None, 265)
+
+
+def test_missing_report_leaves_all_counts_unknown() -> None:
+    lookup = TokenUsage(None, None, None)
+    answer = TokenUsage(150, 5, 155)
+
+    assert lookup.add(answer) == TokenUsage(None, None, None)
+
+
+def test_reported_zero_counts_are_known() -> None:
+    lookup = TokenUsage(100, 10, 110)
+    answer = TokenUsage(0, 0, 0)
+
+    assert lookup.add(answer) == TokenUsage(100, 10, 110)
