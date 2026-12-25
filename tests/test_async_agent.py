@@ -1,6 +1,7 @@
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing
 from unittest.mock import patch
 
 import pytest
@@ -407,3 +408,33 @@ def test_stream_rejects_unsupported_model_before_request() -> None:
         assert model.requests == []
 
     asyncio.run(scenario())
+
+
+def test_stream_delivers_first_piece_before_second_is_available() -> None:
+    async def scenario() -> None:
+        allow_second = asyncio.Event()
+
+        class PausedModel:
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                raise AssertionError("Expected a streaming request")
+
+            async def stream_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> AsyncGenerator[str]:
+                yield "Payment "
+                await allow_second.wait()
+                yield "is paid."
+
+        agent = AsyncAgent(PausedModel())
+        async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+            first = await anext(stream)
+            assert first == "Payment "
+
+            allow_second.set()
+            second = await anext(stream)
+            assert first + second == "Payment is paid."
+            assert await anext(stream, None) is None
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
