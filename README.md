@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). The v0.2.0 release wheel does not include these async APIs or the new [execution errors](#handle-execution-limits).
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run). The v0.2.0 release wheel does not include token usage, these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -293,7 +293,7 @@ PY
 
 ### Run an async tool loop offline
 
-Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model requests a lookup for the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup.
+Run this from a [development checkout](#set-up-a-development-checkout) without credentials or network access. The scripted model requests a lookup for the synthetic payment ID `pay_123`. Its second reply uses the status returned by the local lookup. Both token reports are simulated.
 
 ```bash
 uv run --offline --locked python - <<'PY'
@@ -303,6 +303,7 @@ from collections.abc import Mapping, Sequence
 from agent_runtime import AsyncAgent
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.models import MockModel
+from agent_runtime.usage import TokenUsage
 
 
 class PaymentModel(MockModel):
@@ -318,8 +319,17 @@ class PaymentModel(MockModel):
         self.requests.append(tuple(messages))
         last = messages[-1]
         if isinstance(last, ToolResult) and last.call_id == "call_1":
-            return Message(Role.ASSISTANT, f"Payment pay_123 is {last.result}.")
-        return ToolCall("call_1", "lookup_payment", {"payment_id": "pay_123"})
+            return Message(
+                Role.ASSISTANT,
+                f"Payment pay_123 is {last.result}.",
+                usage=TokenUsage(150, 5, 155),
+            )
+        return ToolCall(
+            "call_1",
+            "lookup_payment",
+            {"payment_id": "pay_123"},
+            usage=TokenUsage(100, 10, 110),
+        )
 
 
 async def main() -> None:
@@ -336,6 +346,7 @@ async def main() -> None:
     print(result.output)  # Payment pay_123 is paid.
     print(len(model.requests), calls)  # 2 ['pay_123']
     print(result.messages[2])  # ToolResult(call_id='call_1', result='paid')
+    print(result.usage)  # TokenUsage(input_tokens=250, output_tokens=15, total_tokens=265)
 
 
 asyncio.run(main())
@@ -354,6 +365,22 @@ The [async loop tests](tests/test_async_tool_loop.py) use `asyncio.Event` to pau
 ```bash
 uv run --offline --locked pytest -q tests/test_async_tool_loop.py -W error
 ```
+
+### Read token usage for one run
+
+In the [offline payment example](#run-an-async-tool-loop-offline), the scripted model reports 110 tokens for the lookup request and 155 for the answer. The local lookup produces no token report. Both `Agent.run()` and `AsyncAgent.run()` return the combined counts in `result.usage`. To inspect individual counts, replace `print(result.usage)` inside `main()` with these lines.
+
+```python
+print(result.usage.input_tokens)  # 250
+print(result.usage.output_tokens)  # 15
+print(result.usage.total_tokens)  # 265
+```
+
+The OpenAI Responses and Gemini Interactions adapters read each count separately. The SDK adds the reported totals directly because Gemini can include thought tokens beyond input and output. Custom models can supply `usage=TokenUsage(...)` on each `ToolCall` and assistant `Message`.
+
+- **Missing counts.** A reported zero stays zero. The built-in adapters treat a missing count or a malformed value such as a boolean, negative number, float or string as unknown. That count becomes `None` for the run. Other complete counts remain available. If any reply has no usable report, all three counts are `None`. Use `is None` to check for an unknown count.
+- **History.** Each run counts only its new model replies. If you pass `message_history`, the provider can count that text in the new request's input. The SDK never adds the old replies' reports again. Concurrent runs keep separate totals.
+- **Retries.** A follow-up that returns HTTP 503 and then succeeds contributes the successful reply once. The SDK cannot tell whether the provider charged for a failed attempt.
 
 ### Set a deadline for an entire run
 
