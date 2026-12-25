@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 
 import pytest
 
@@ -197,6 +198,11 @@ def test_payment_usage_counts_only_new_replies() -> None:
 
     first = agent.run("Is pay_123 paid?", max_tool_calls=1)
     assert first.usage == TokenUsage(250, 15, 265)
+    estimate = first.usage.estimate_cost(
+        input_per_million=Decimal("2"),
+        output_per_million=Decimal("8"),
+    )
+    assert estimate == Decimal("0.00062")
 
     second = agent.run("Which payment?", message_history=first.messages)
     assert requests[2] == first.messages + (Message(Role.USER, "Which payment?"),)
