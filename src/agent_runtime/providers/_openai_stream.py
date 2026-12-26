@@ -1,4 +1,10 @@
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from typing import cast
+
+import httpx
+
+from agent_runtime.providers._json import decode_json
 
 
 @dataclass(frozen=True)
@@ -22,3 +28,29 @@ def parse_stream_event(event: dict[str, object]) -> StreamEvent:
         raise ValueError(f"OpenAI stream received {event_type}")
 
     return StreamEvent(completed=event_type == "response.completed")
+
+
+async def read_stream_text(response: httpx.Response) -> AsyncGenerator[str]:
+    data: list[str] = []
+    async for line in response.aiter_lines():
+        if line:
+            field, _, value = line.partition(":")
+            if field == "data":
+                data.append(value.removeprefix(" "))
+            continue
+
+        if not data:
+            continue
+
+        payload = decode_json("\n".join(data))
+        data.clear()
+        if not isinstance(payload, dict):
+            raise ValueError("OpenAI stream event must be an object")
+
+        event = parse_stream_event(cast(dict[str, object], payload))
+        if event.completed:
+            return
+        if event.text is not None:
+            yield event.text
+
+    raise ValueError("OpenAI stream ended before response.completed")

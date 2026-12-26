@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from unittest.mock import patch
 
 import httpx
@@ -8,7 +9,7 @@ import pytest
 from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.providers import _retry
-from agent_runtime.providers._openai_stream import parse_stream_event
+from agent_runtime.providers._openai_stream import parse_stream_event, read_stream_text
 from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
 from agent_runtime.usage import TokenUsage
 
@@ -737,3 +738,27 @@ def test_openai_text_delta_preserves_space_without_completing_reply() -> None:
     end = parse_stream_event({"type": "response.completed"})
     assert end.text is None
     assert end.completed
+
+
+def test_openai_stream_reads_split_and_combined_events() -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        yield (
+            b"event: response.output_text.delta\n"
+            b'data: {"type":"response.output_text.delta","delta":"Pay'
+        )
+        yield (
+            b'ment "}\n\n'
+            b'data: {"type":"response.output_text.delta",\n'
+            b'data: "delta":"is paid."}\n\n'
+            b'data: {"type":"response.completed"}\n\n'
+        )
+
+    async def scenario() -> None:
+        response = httpx.Response(200, content=chunks())
+        try:
+            pieces = [piece async for piece in read_stream_text(response)]
+            assert pieces == ["Payment ", "is paid."]
+        finally:
+            await response.aclose()
+
+    asyncio.run(scenario())
