@@ -861,3 +861,70 @@ def test_openai_stream_interruption_does_not_replay_text(read_error: bool) -> No
             assert not client.is_closed
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize(
+    ("event", "error"),
+    [
+        (b'{"type":"error","message":"Upstream error"}', "received error"),
+        (b'{"type":"response.failed"}', r"received response\.failed"),
+        (b'{"type":"response.incomplete"}', r"received response\.incomplete"),
+        (b"not JSON", None),
+        (b"[]", "must be an object"),
+        (b"{}", "event type"),
+        (b'{"type":"response.output_text.delta","delta":42}', "must be a string"),
+    ],
+)
+def test_openai_stream_stops_at_bad_event(event: bytes, error: str | None) -> None:
+    async def scenario() -> None:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b'data: {"type":"response.output_text.delta","delta":"Payment "}\n\n'
+            yield b"data: " + event + b"\n\n"
+            raise AssertionError("The reader continued past the bad event")
+
+        response = httpx.Response(200, content=chunks())
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+            async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+                assert await anext(stream) == "Payment "
+                with pytest.raises(ValueError, match=error):
+                    await anext(stream)
+
+            assert response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_openai_stream_does_not_retry_503() -> None:
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            503,
+            headers={"Retry-After": "0"},
+            stream=httpx.ByteStream(b"Service unavailable"),
+        )
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel(
+                "test-model", api_key="dummy-key", client=client, max_retries=2
+            )
+            agent = AsyncAgent(model)
+            async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+                with pytest.raises(httpx.HTTPStatusError) as raised:
+                    await anext(stream)
+
+            assert raised.value.response.status_code == 503
+            assert raised.value.response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+    assert len(requests) == 1
