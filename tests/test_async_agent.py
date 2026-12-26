@@ -537,3 +537,67 @@ def test_stream_failure_reaches_caller_once_and_releases_slot() -> None:
         assert model.requests == [(first,), (second,)]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_cancelling_stream_closes_model_and_releases_slot() -> None:
+    async def scenario() -> None:
+        waiting_for_second = asyncio.Event()
+        allow_second = asyncio.Event()
+        submitted = asyncio.Event()
+        events: list[str] = []
+
+        class PaymentModel:
+            async def stream_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> AsyncGenerator[str]:
+                try:
+                    yield "Payment "
+                    waiting_for_second.set()
+                    await allow_second.wait()
+                    yield "is paid."
+                except asyncio.CancelledError:
+                    events.append("model cancelled")
+                    raise
+                finally:
+                    events.append("stream closed")
+
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                events.append("next run started")
+                return Message(Role.ASSISTANT, "Pending")
+
+        agent = AsyncAgent(PaymentModel(), max_concurrency=1)
+
+        async def read_payment() -> None:
+            async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+                async for piece in stream:
+                    events.append(piece)
+
+        async def next_payment() -> RunResult:
+            submitted.set()
+            return await agent.run("Is payment pay_456 paid?")
+
+        active = asyncio.create_task(read_payment())
+        await waiting_for_second.wait()
+        assert events == ["Payment "]
+
+        queued = asyncio.create_task(next_payment())
+        await submitted.wait()
+        assert not queued.done()
+        assert events == ["Payment "]
+
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await active
+
+        result = await queued
+        assert result.output == "Pending"
+        assert events == [
+            "Payment ",
+            "model cancelled",
+            "stream closed",
+            "next run started",
+        ]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
