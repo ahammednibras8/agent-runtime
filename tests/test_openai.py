@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from unittest.mock import patch
 
 import httpx
@@ -762,3 +763,57 @@ def test_openai_stream_reads_split_and_combined_events() -> None:
             await response.aclose()
 
     asyncio.run(scenario())
+
+
+def test_openai_stream_delivers_first_piece_before_second_is_available() -> None:
+    async def scenario() -> None:
+        allow_second = asyncio.Event()
+        requests: list[httpx.Request] = []
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b'data: {"type":"response.output_text.delta","delta":"Payment "}\n\n'
+            await allow_second.wait()
+            yield (
+                b'data: {"type":"response.output_text.delta","delta":"is paid."}\n\n'
+                b'data: {"type":"response.output_text.done","text":"Payment is paid."}\n\n'
+                b'data: {"type":"response.completed"}\n\n'
+            )
+
+        response = httpx.Response(200, content=chunks())
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, system_prompt="Answer payment questions.")
+            previous = Message(Role.USER, "My payment ID is pay_123.")
+            stream = agent.stream("Is it paid?", message_history=[previous])
+
+            async with aclosing(stream):
+                assert await anext(stream) == "Payment "
+                allow_second.set()
+                assert await anext(stream) == "is paid."
+                assert await anext(stream, None) is None
+
+            assert response.is_closed
+            assert not client.is_closed
+
+        assert len(requests) == 1
+        request = requests[0]
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        assert request.headers["authorization"] == "Bearer dummy-key"
+        assert json.loads(request.content) == {
+            "model": "test-model",
+            "input": [
+                {"role": "system", "content": "Answer payment questions."},
+                {"role": "user", "content": "My payment ID is pay_123."},
+                {"role": "user", "content": "Is it paid?"},
+            ],
+            "store": False,
+            "stream": True,
+        }
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
