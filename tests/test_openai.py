@@ -8,6 +8,7 @@ import pytest
 from agent_runtime import Agent, AsyncAgent, RunResult
 from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.providers import _retry
+from agent_runtime.providers._openai_stream import parse_stream_event
 from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
 from agent_runtime.usage import TokenUsage
 
@@ -720,3 +721,19 @@ def test_async_openai_stops_before_repeating_lookup() -> None:
         "call_id": "call_1",
         "output": "paid",
     }
+
+
+def test_openai_text_delta_preserves_space_without_completing_reply() -> None:
+    piece = parse_stream_event(
+        {"type": "response.output_text.delta", "delta": "Payment "}
+    )
+    assert piece.text == "Payment "
+    assert not piece.completed
+
+    part = parse_stream_event({"type": "response.output_text.done", "text": "Payment "})
+    assert part.text is None
+    assert not part.completed
+
+    end = parse_stream_event({"type": "response.completed"})
+    assert end.text is None
+    assert end.completed
