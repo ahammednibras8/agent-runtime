@@ -817,3 +817,47 @@ def test_openai_stream_delivers_first_piece_before_second_is_available() -> None
         }
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("read_error", [False, True], ids=["eof", "read-error"])
+def test_openai_stream_interruption_does_not_replay_text(read_error: bool) -> None:
+    async def scenario() -> None:
+        requests: list[httpx.Request] = []
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b'data: {"type":"response.output_text.delta","delta":"Payment "}\n\n'
+            yield (
+                b'data: {"type":"response.output_text.done","text":"Payment "}\n\n'
+                b'data: {"type":"response.content_part.done",'
+                b'"part":{"type":"output_text","text":"Payment "}}\n\n'
+            )
+            if read_error:
+                raise httpx.ReadError("Connection lost")
+
+        response = httpx.Response(200, content=chunks())
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel(
+                "test-model", api_key="dummy-key", client=client, max_retries=2
+            )
+            agent = AsyncAgent(model)
+            async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+                assert await anext(stream) == "Payment "
+                if read_error:
+                    with pytest.raises(httpx.ReadError, match="Connection lost"):
+                        await anext(stream)
+                else:
+                    with pytest.raises(
+                        ValueError, match=r"ended before response\.completed"
+                    ):
+                        await anext(stream)
+
+            assert len(requests) == 1
+            assert response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
