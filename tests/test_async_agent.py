@@ -438,3 +438,55 @@ def test_stream_delivers_first_piece_before_second_is_available() -> None:
             assert await anext(stream, None) is None
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("stop_early", [False, True], ids=["complete", "early-close"])
+def test_stream_releases_slot_for_queued_run(stop_early: bool) -> None:
+    async def scenario() -> None:
+        submitted = asyncio.Event()
+        events: list[str] = []
+
+        class PaymentModel:
+            async def stream_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> AsyncGenerator[str]:
+                try:
+                    yield "Payment "
+                    events.append("second piece")
+                    yield "is paid."
+                finally:
+                    events.append("stream closed")
+
+            async def generate_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> Message:
+                events.append("next run started")
+                return Message(Role.ASSISTANT, "Pending")
+
+        agent = AsyncAgent(PaymentModel(), max_concurrency=1)
+
+        async def next_payment() -> RunResult:
+            submitted.set()
+            return await agent.run("Is payment pay_456 paid?")
+
+        async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+            assert await anext(stream) == "Payment "
+
+            queued = asyncio.create_task(next_payment())
+            await submitted.wait()
+            assert not queued.done()
+            assert events == []
+
+            if not stop_early:
+                assert await anext(stream) == "is paid."
+                assert await anext(stream, None) is None
+
+        assert "stream closed" in events
+        result = await queued
+        assert result.output == "Pending"
+        if stop_early:
+            assert events == ["stream closed", "next run started"]
+        else:
+            assert events == ["second piece", "stream closed", "next run started"]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
