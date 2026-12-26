@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), [stream text offline](#stream-text-offline), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -242,6 +242,52 @@ The mock replies immediately. To see another task make progress while a reply is
 ```bash
 uv run --locked pytest -q tests/test_async_agent.py::test_other_task_can_progress_while_model_waits
 ```
+
+### Stream text offline
+
+Run this from a [development checkout](#set-up-a-development-checkout). The first request stops after `"Payment "`. The second prints each piece as it arrives. Both use the same agent with one available slot.
+
+```bash
+uv run --offline --locked python - <<'PY'
+import asyncio
+from contextlib import aclosing
+
+from agent_runtime import AsyncAgent
+from agent_runtime.models import StreamingMockModel
+
+
+async def main() -> None:
+    model = StreamingMockModel("Payment ", "is paid.")
+    agent = AsyncAgent(model, max_concurrency=1)
+    prompt = "Is payment pay_123 paid?"
+
+    async with aclosing(agent.stream(prompt)) as stream:
+        async for piece in stream:
+            print(repr(piece))
+            break
+
+    async with aclosing(agent.stream(prompt)) as stream:
+        async for piece in stream:
+            print(piece, end="", flush=True)
+        print()
+
+
+asyncio.run(main())
+PY
+```
+
+The first line uses `repr()` to show the space after `Payment`.
+
+```text
+'Payment '
+Payment is paid.
+```
+
+`break` stops the loop. Leaving the `async with` block closes the stream and frees the [concurrency slot](#limit-concurrent-runs) for the next request. If the model fails midway, the caller receives the error. The agent does not replay the text. Treat the reply as complete only when the stream ends normally.
+
+`stream()` uses the same system prompt and `message_history` rules as `run()`. It yields strings from one request and skips tool execution. Use `await agent.run(prompt)` for a complete `RunResult`.
+
+Models opt in by providing `stream_async(messages)` alongside `generate_async(messages)`, as defined by `agent_runtime.models.AsyncStreamingModel`. With `MockModel` or the current OpenAI and Gemini adapters, the first read raises `RuntimeError` before any request.
 
 ### Limit concurrent runs
 
