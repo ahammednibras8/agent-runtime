@@ -490,3 +490,50 @@ def test_stream_releases_slot_for_queued_run(stop_early: bool) -> None:
             assert events == ["second piece", "stream closed", "next run started"]
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_stream_failure_reaches_caller_once_and_releases_slot() -> None:
+    async def scenario() -> None:
+        failure = ConnectionError("Connection lost after first piece")
+        closed = asyncio.Event()
+        submitted = asyncio.Event()
+
+        class FailingModel(MockModel):
+            async def stream_async(
+                self, messages: Sequence[ConversationItem]
+            ) -> AsyncGenerator[str]:
+                self.requests.append(tuple(messages))
+                try:
+                    yield "Payment "
+                    raise failure
+                finally:
+                    closed.set()
+
+        model = FailingModel("Pending")
+        agent = AsyncAgent(model, max_concurrency=1)
+        first = Message(Role.USER, "Is payment pay_123 paid?")
+        second = Message(Role.USER, "Is payment pay_456 paid?")
+
+        async def next_payment() -> RunResult:
+            submitted.set()
+            return await agent.run(second.content)
+
+        async with aclosing(agent.stream(first.content)) as stream:
+            assert await anext(stream) == "Payment "
+
+            queued = asyncio.create_task(next_payment())
+            await submitted.wait()
+            assert not queued.done()
+            assert model.requests == [(first,)]
+
+            with pytest.raises(ConnectionError) as raised:
+                await anext(stream)
+
+            assert raised.value is failure
+            assert closed.is_set()
+
+        result = await queued
+        assert result.output == "Pending"
+        assert model.requests == [(first,), (second,)]
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
