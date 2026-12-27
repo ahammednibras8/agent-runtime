@@ -928,3 +928,61 @@ def test_openai_stream_does_not_retry_503() -> None:
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["early-close", "cancel"])
+def test_openai_stream_closes_before_queued_run(cancel: bool) -> None:
+    async def scenario() -> None:
+        submitted = asyncio.Event()
+        waiting_for_second = asyncio.Event()
+        events: list[str] = []
+
+        class PaymentStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield b'data: {"type":"response.output_text.delta","delta":"Payment "}\n\n'
+                waiting_for_second.set()
+                await asyncio.Event().wait()
+
+            async def aclose(self) -> None:
+                events.append("stream closed")
+
+        response = httpx.Response(200, stream=PaymentStream())
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if json.loads(request.content).get("stream"):
+                events.append("stream started")
+                return response
+
+            events.append("next run started")
+            output = _assistant_output({"type": "output_text", "text": "Pending"})
+            return httpx.Response(200, json={"status": "completed", "output": [output]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncOpenAIModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model, max_concurrency=1)
+
+            async def next_payment() -> RunResult:
+                submitted.set()
+                return await agent.run("Is payment pay_456 paid?")
+
+            async with aclosing(agent.stream("Is payment pay_123 paid?")) as stream:
+                assert await anext(stream) == "Payment "
+                queued = asyncio.create_task(next_payment())
+                await submitted.wait()
+                assert not queued.done()
+                assert events == ["stream started"]
+
+                if cancel:
+                    pending = asyncio.create_task(anext(stream))
+                    await waiting_for_second.wait()
+                    pending.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await pending
+
+            assert response.is_closed
+            result = await queued
+            assert result.output == "Pending"
+            assert events == ["stream started", "stream closed", "next run started"]
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
