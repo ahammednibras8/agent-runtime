@@ -18,12 +18,21 @@ def parse_stream_event(event: dict[str, object]) -> StreamEvent:
     if not isinstance(event_type, str) or not event_type:
         raise ValueError("Expected a Gemini stream event type")
 
+    if event_type == "interaction.status_update":
+        status = event.get("status")
+        if status not in ("in_progress", "completed"):
+            raise ValueError("Gemini interaction cannot continue")
+        return StreamEvent()
+
     if event_type == "step.delta":
         delta_value = event.get("delta")
         if not isinstance(delta_value, dict):
             raise ValueError("Gemini stream delta must be an object")
         delta = cast(dict[str, object], delta_value)
-        if delta.get("type") != "text":
+        delta_type = delta.get("type")
+        if not isinstance(delta_type, str) or not delta_type:
+            raise ValueError("Expected a Gemini delta type")
+        if delta_type != "text":
             return StreamEvent()
 
         text = delta.get("text")
