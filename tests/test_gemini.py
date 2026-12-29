@@ -1219,3 +1219,66 @@ def test_gemini_stream_closes_before_queued_run(cancel: bool) -> None:
             assert not client.is_closed
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_gemini_stream_preserves_signed_history_and_does_not_retry_503() -> None:
+    requests: list[httpx.Request] = []
+    prompt = "Check payment pay_123."
+    follow_up = "Is it paid?"
+    signed_steps = [
+        {"type": "thought", "signature": "payment-sig"},
+        _model_output({"type": "text", "text": "Payment found."}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200, json={"status": "completed", "steps": signed_steps}
+            )
+        return httpx.Response(
+            503,
+            headers={"Retry-After": "0"},
+            stream=httpx.ByteStream(b"Service unavailable"),
+        )
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel(
+                "test-model", api_key="dummy-key", client=client, max_retries=2
+            )
+            agent = AsyncAgent(model, system_prompt="Answer payment questions.")
+            first = await agent.run(prompt)
+            assert first.output == "Payment found."
+            assert len(requests) == 1
+
+            stream = agent.stream(follow_up, message_history=first.messages)
+            async with aclosing(stream):
+                with pytest.raises(httpx.HTTPStatusError) as raised:
+                    await anext(stream)
+
+            assert raised.value.response.status_code == 503
+            assert raised.value.response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+    assert len(requests) == 2
+    request = requests[1]
+    assert request.method == "POST"
+    assert (
+        str(request.url) == "https://generativelanguage.googleapis.com/v1/interactions"
+    )
+    assert request.headers["x-goog-api-key"] == "dummy-key"
+    assert "api-revision" not in request.headers
+    assert json.loads(request.content) == {
+        "model": "test-model",
+        "system_instruction": "Answer payment questions.",
+        "store": False,
+        "stream": True,
+        "input": [
+            {"type": "user_input", "content": [{"type": "text", "text": prompt}]},
+            *signed_steps,
+            {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
+        ],
+    }
