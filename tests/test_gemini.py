@@ -1111,3 +1111,46 @@ def test_gemini_stream_delivers_first_piece_early() -> None:
             assert json.loads(requests[0].content)["stream"] is True
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+@pytest.mark.parametrize("read_error", [False, True], ids=["eof", "read-error"])
+def test_gemini_stream_interruption_does_not_replay_text(read_error: bool) -> None:
+    async def scenario() -> None:
+        requests: list[httpx.Request] = []
+
+        async def chunks():
+            yield (
+                b'data: {"event_type":"step.start","index":0,'
+                b'"step":{"type":"model_output"}}\n\n'
+                b'data: {"event_type":"step.delta","index":0,'
+                b'"delta":{"type":"text","text":"Payment "}}\n\n'
+            )
+            if read_error:
+                raise httpx.ReadError("Connection lost")
+            yield b'data: {"event_type":"step.stop","index":0}\n\n'
+
+        response = httpx.Response(200, content=chunks())
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel(
+                "test-model", api_key="dummy-key", client=client, max_retries=2
+            )
+            agent = AsyncAgent(model)
+            async with aclosing(agent.stream("Is it paid?")) as stream:
+                assert await anext(stream) == "Payment "
+                if read_error:
+                    with pytest.raises(httpx.ReadError, match="Connection lost"):
+                        await anext(stream)
+                else:
+                    with pytest.raises(ValueError, match="before interaction"):
+                        await anext(stream)
+
+            assert len(requests) == 1
+            assert response.is_closed
+            assert not client.is_closed
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
