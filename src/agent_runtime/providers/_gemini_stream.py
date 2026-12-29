@@ -56,6 +56,8 @@ def parse_stream_event(event: dict[str, object]) -> StreamEvent:
 
 async def read_stream_text(response: httpx.Response) -> AsyncGenerator[str]:
     data: list[str] = []
+    output_steps: set[int] = set()
+
     async for line in response.aiter_lines():
         if line:
             field, _, value = line.partition(":")
@@ -71,10 +73,38 @@ async def read_stream_text(response: httpx.Response) -> AsyncGenerator[str]:
         if not isinstance(payload, dict):
             raise ValueError("Gemini stream event must be an object")
 
-        event = parse_stream_event(cast(dict[str, object], payload))
+        raw = cast(dict[str, object], payload)
+        if raw.get("event_type") == "step.start":
+            index = raw.get("index")
+            if type(index) is not int or index < 0:
+                raise ValueError("Invalid Gemini step index")
+
+            step_value = raw.get("step")
+            if not isinstance(step_value, dict):
+                raise ValueError("Gemini step must be an object")
+
+            step = cast(dict[str, object], step_value)
+            step_type = step.get("type")
+            if not isinstance(step_type, str) or not step_type:
+                raise ValueError("Expected a Gemini step type")
+            if step_type == "model_output":
+                output_steps.add(index)
+            else:
+                output_steps.discard(index)
+            continue
+
+        event = parse_stream_event(raw)
         if event.completed:
             return
-        if event.text is not None:
-            yield event.text
+
+        if raw.get("event_type") in ("step.delta", "step.stop"):
+            index = raw.get("index")
+            if type(index) is not int or index < 0:
+                raise ValueError("Invalid Gemini step index")
+
+            if raw["event_type"] == "step.stop":
+                output_steps.discard(index)
+            elif index in output_steps and event.text is not None:
+                yield event.text
 
     raise ValueError("Gemini stream ended before interaction.completed")

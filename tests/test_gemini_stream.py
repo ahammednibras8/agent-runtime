@@ -35,7 +35,19 @@ def test_parse_gemini_non_text_delta() -> None:
 def test_gemini_reader_requires_interaction_completed() -> None:
     async def chunks():
         yield (
+            b'data: {"event_type":"step.start","index":0,"step":{"type":"thought"}}\n\n'
+        )
+        yield (
             b'data: {"event_type":"step.delta","index":0,'
+            b'"delta":{"type":"text","text":"Hidden"}}\n\n'
+        )
+        yield b'data: {"event_type":"step.stop","index":0}\n\n'
+        yield (
+            b'data: {"event_type":"step.start","index":1,'
+            b'"step":{"type":"model_output"}}\n\n'
+        )
+        yield (
+            b'data: {"event_type":"step.delta","index":1,'
             b'"delta":{"type":"text","text":"Payment "}}\n\n'
         )
         yield (
