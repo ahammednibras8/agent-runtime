@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import aclosing
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -1065,3 +1066,48 @@ def test_gemini_replays_signed_history_without_rerunning_tool() -> None:
         *answer_steps,
         {"type": "user_input", "content": [{"type": "text", "text": follow_up}]},
     ]
+
+
+def test_gemini_stream_delivers_first_piece_early() -> None:
+    async def scenario() -> None:
+        allow_second = asyncio.Event()
+        requests: list[httpx.Request] = []
+
+        async def chunks():
+            yield b'data: {"event_type":"step.start","index":0,'
+            yield (
+                b'"step":{"type":"model_output"}}\n\n'
+                b'data: {"event_type":"step.delta","index":0,'
+                b'"delta":{"type":"text","text":"Payment "}}\n\n'
+            )
+            await allow_second.wait()
+            yield (
+                b'data: {"event_type":"step.delta","index":0,'
+                b'"delta":{"type":"text","text":"is paid."}}\n\n'
+                b'data: {"event_type":"step.stop","index":0}\n\n'
+                b'data: {"event_type":"interaction.completed",'
+                b'"interaction":{"status":"completed"}}\n\n'
+            )
+
+        response = httpx.Response(200, content=chunks())
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return response
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            model = AsyncGeminiModel("test-model", api_key="dummy-key", client=client)
+            agent = AsyncAgent(model)
+            async with aclosing(agent.stream("Is it paid?")) as stream:
+                assert await anext(stream) == "Payment "
+                allow_second.set()
+                assert await anext(stream) == "is paid."
+                assert await anext(stream, None) is None
+
+            assert response.is_closed
+            assert not client.is_closed
+            assert len(requests) == 1
+            assert requests[0].method == "POST"
+            assert json.loads(requests[0].content)["stream"] is True
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))

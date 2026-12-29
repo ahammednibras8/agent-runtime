@@ -1,11 +1,13 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import cast
 
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._gemini_stream import read_stream_text
 from agent_runtime.providers._json import decode_json
 from agent_runtime.providers._retry import retry_model_request, validate_max_retries
 from agent_runtime.providers._usage import read_usage
@@ -89,6 +91,25 @@ class AsyncGeminiModel:
         reply = await self.generate_with_tools_async(messages, tools={})
         assert isinstance(reply, Message)
         return reply
+
+    async def stream_async(
+        self, messages: Sequence[ConversationItem]
+    ) -> AsyncGenerator[str]:
+        """Yield text from one Gemini request without replaying visible output."""
+        payload = _build_payload(self._model_name, messages, tools={})
+        payload["stream"] = True
+
+        async with self._client.stream(
+            "POST",
+            "https://generativelanguage.googleapis.com/v1/interactions",
+            headers={"x-goog-api-key": self._api_key},
+            json=payload,
+            follow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            async with aclosing(read_stream_text(response)) as stream:
+                async for piece in stream:
+                    yield piece
 
     async def generate_with_tools_async(
         self,
