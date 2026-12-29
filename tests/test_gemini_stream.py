@@ -102,3 +102,28 @@ def test_gemini_rejects_incomplete_interaction() -> None:
                 "interaction": {"status": "incomplete"},
             }
         )
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"event_type": "step.delta", "index": 0, "delta": {"text": "is paid."}},
+        {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": 7}},
+        {"event_type": "interaction.status_update", "status": "failed"},
+        {"event_type": "interaction.status_update", "status": "cancelled"},
+        {"event_type": "interaction.status_update", "status": "incomplete"},
+        {"event_type": "error", "error": {"message": "Request failed"}},
+    ],
+)
+def test_gemini_rejects_bad_stream_events(event: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        parse_stream_event(event)
+
+
+@pytest.mark.parametrize("status", ["in_progress", "completed"])
+def test_gemini_status_update_does_not_finish_stream(status: str) -> None:
+    event = parse_stream_event(
+        {"event_type": "interaction.status_update", "status": status}
+    )
+    assert not event.completed
+    assert event.text is None
