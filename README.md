@@ -10,7 +10,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 **Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), stream text [offline](#stream-text-offline) or [from OpenAI](#stream-text-from-openai), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
+**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), stream text [offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
 
 See the [changelog](CHANGELOG.md) for features and limitations.
 
@@ -287,7 +287,7 @@ Payment is paid.
 
 `stream()` uses the same system prompt and `message_history` rules as `run()`. It yields strings from one request and skips tool execution. Use `await agent.run(prompt)` for a complete `RunResult`.
 
-Models opt in by providing `stream_async(messages)` alongside `generate_async(messages)`, as defined by `agent_runtime.models.AsyncStreamingModel`. Both `StreamingMockModel` and [`AsyncOpenAIModel`](#stream-text-from-openai) support streaming. With `MockModel` or `AsyncGeminiModel`, the first read raises `RuntimeError` before any request.
+Models opt in by providing `stream_async(messages)` alongside `generate_async(messages)`, as defined by `agent_runtime.models.AsyncStreamingModel`. `StreamingMockModel`, [`AsyncOpenAIModel`](#stream-text-from-openai) and [`AsyncGeminiModel`](#stream-text-from-gemini) support streaming. With `MockModel`, the first read raises `RuntimeError` before any request.
 
 ### Limit concurrent runs
 
@@ -499,7 +499,7 @@ Try each change separately with the local model.
 
 The model asks for `lookup_payment("pay_123")`. The lookup returns `"paid"`, but the follow-up request gets HTTP 503. Restarting the run could repeat the lookup. With `max_retries=1`, the adapter resends the same follow-up, including the call ID, result and provider history. If that succeeds, the run finishes after **three HTTP attempts and one lookup**.
 
-Retries are off by default (`max_retries=0`). This setting applies to `run()`. [OpenAI streaming](#stream-text-from-openai) always makes one SDK attempt. To opt in to retries, add `max_retries=1` to the model constructor in the [OpenAI](#run-an-async-tool-with-openai) or [Gemini](#run-an-async-tool-with-gemini) example. Here is the change for OpenAI.
+Retries are off by default (`max_retries=0`). This setting applies to `run()`. When [streaming from OpenAI](#stream-text-from-openai) or [Gemini](#stream-text-from-gemini), the SDK makes one attempt even if you enable retries. To opt in to retries, add `max_retries=1` to the model constructor in the [OpenAI](#run-an-async-tool-with-openai) or [Gemini](#run-an-async-tool-with-gemini) example. Here is the change for OpenAI.
 
 ```python
 model = AsyncOpenAIModel(
@@ -695,6 +695,47 @@ Your application owns the HTTPX client. Reuse it inside the `async with` block, 
 
 With no tools registered, `AsyncAgent` asks for a complete text reply. `AsyncGeminiModel` raises `ValueError` for malformed replies and unadvertised function calls. The adapter disables redirects and makes one HTTP attempt by default. You can [enable retries](#retry-an-async-model-request).
 
+### Stream text from Gemini
+
+From a [development checkout](#set-up-a-development-checkout), set `GEMINI_API_KEY` and choose a model that supports [Gemini Interactions v1](https://aistudio.google.com/api-reference/interactions-api?api-version=v1) for `GEMINI_MODEL`. This example sends a fictional payment status to Gemini in **one live request** that may incur charges. It never contacts a payment service.
+
+```bash
+uv run --locked python - <<'PY'
+import asyncio
+import os
+from contextlib import aclosing
+
+import httpx
+
+from agent_runtime import AsyncAgent
+from agent_runtime.providers.gemini import AsyncGeminiModel
+
+
+async def main() -> None:
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        model = AsyncGeminiModel(
+            model_name=os.environ["GEMINI_MODEL"],
+            api_key=os.environ["GEMINI_API_KEY"],
+            client=client,
+        )
+        agent = AsyncAgent(model)
+        prompt = "Payment pay_123 has status paid. Confirm it in one short sentence."
+        async with aclosing(agent.stream(prompt)) as stream:
+            async for piece in stream:
+                print(piece, end="", flush=True)
+        print()
+
+
+asyncio.run(main())
+PY
+```
+
+To stop early, add `break` after the `print` inside the loop, as in the [offline example](#stream-text-offline). Leaving the `aclosing` block closes the HTTP response and frees the agent's slot. You can reuse the HTTPX client inside its outer block.
+
+The adapter yields text from active `model_output` steps in order, including spaces. It skips thoughts, signatures and metadata. A `step.stop` event ends one step. The reply succeeds only when `interaction.completed` reports status `completed`. If the connection drops after `"Payment "`, the next read raises an error. Treat the displayed text as partial. The SDK never retries or replays the stream.
+
+To continue a previous `run()`, pass `message_history=result.messages` to `agent.stream(...)`. The request preserves signed steps and sends `store=false`. Streaming yields strings. Use `await agent.run(prompt)` for tool execution, a new transcript or token usage.
+
 ### Run an async tool with Gemini
 
 This example checks the same synthetic payment as the [offline tool loop](#run-an-async-tool-loop-offline). The lookup runs locally and never contacts a payment service. Gemini receives the prompt and tool schema. If it requests the lookup, the second request also includes Gemini's earlier steps and the lookup result.
@@ -748,10 +789,10 @@ With `store=false`, the adapter replays Gemini's thought steps in order and pair
 
 In a live check with `gemini-3.5-flash-lite`, both requests returned HTTP 200. The lookup ran once for `pay_123`. The second request replayed the signed thought step and function call, then sent `paid` with the matching call ID. Gemini returned another signed thought step and answered “Payment pay_123 is paid.” The [offline replay test](tests/test_gemini.py) checks that a follow-up preserves both signatures.
 
-Run the [async Gemini tests](tests/test_gemini.py) without credentials or network access. They cover the payment lookup, signed history, invalid calls, execution limits and text-only requests.
+Run the [async Gemini tests](tests/test_gemini.py) and [stream reader tests](tests/test_gemini_stream.py) without credentials or network access. They cover the payment lookup, signed history, invalid calls, execution limits, early text delivery, interruption and cleanup.
 
 ```bash
-uv run --offline --locked pytest -q tests/test_gemini.py -k async
+uv run --offline --locked pytest -q tests/test_gemini.py tests/test_gemini_stream.py -k "async or stream"
 ```
 
 ### Validate a JSON reply with Pydantic
