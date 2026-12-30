@@ -207,6 +207,7 @@ async def run_live(
     stream: bool = False,
     rates: Rates | None = None,
 ) -> None:
+    result: ProjectReport | None = None
     attempts = 0
 
     async def count_request(_request: httpx.Request) -> None:
@@ -223,11 +224,13 @@ async def run_live(
                 await stream_answer(AsyncAgent(model))
             elif report:
                 result = await run_report(build_agent(model), rates)
-                print(result.model_dump_json())
             else:
                 await ask(build_agent(model), rates)
         finally:
             print("HTTP attempts:", attempts, file=sys.stderr)
+
+    if result is not None:
+        print(result.model_dump_json())
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -420,3 +420,26 @@ def test_invalid_rates(args: list[str], capsys: pytest.CaptureFixture[str]) -> N
 
     assert exc.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.usefixtures("project_files")
+def test_report_client_close_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel(
+        '{"requires_python":">=3.12,<3.14","test_command":"pytest -q"}'
+    )
+    monkeypatch.setitem(main.PROVIDERS, "openai", Mock(return_value=model))
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+
+    with patch.object(httpx, "AsyncClient") as client:
+        client.return_value.__aexit__.side_effect = httpx.CloseError("close failed")
+        with pytest.raises(SystemExit) as exc:
+            main.main(["--openai", "--report"])
+
+    captured = capsys.readouterr()
+    assert len(model.requests) == 4
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "Report failed: close failed" in captured.err
