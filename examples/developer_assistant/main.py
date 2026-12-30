@@ -10,11 +10,11 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel
 
-from agent_runtime import Agent, AsyncAgent
+from agent_runtime import AsyncAgent
 from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
-from agent_runtime.models import MockModel, Model, StreamingMockModel
-from agent_runtime.providers.gemini import AsyncGeminiModel, GeminiModel
-from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
+from agent_runtime.models import AsyncModel, MockModel, StreamingMockModel
+from agent_runtime.providers.gemini import AsyncGeminiModel
+from agent_runtime.providers.openai import AsyncOpenAIModel
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,22 +24,23 @@ class ProjectReport(BaseModel, extra="forbid"):
     test_command: str
 
 
-def read_python_requirement() -> str:
-    with (PROJECT_ROOT / "pyproject.toml").open("rb") as file:
-        config = tomllib.load(file)
-    return config["project"]["requires-python"]
+async def read_python_requirement() -> str:
+    path = PROJECT_ROOT / "pyproject.toml"
+    text = await asyncio.to_thread(path.read_text, encoding="utf-8")
+    return tomllib.loads(text)["project"]["requires-python"]
 
 
-def read_development_checks() -> str:
-    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+async def read_development_checks() -> str:
+    path = PROJECT_ROOT / "README.md"
+    readme = await asyncio.to_thread(path.read_text, encoding="utf-8")
     _, heading, rest = readme.partition("## Development checks\n")
     if not heading:
         raise ValueError("README is missing the Development checks section")
     return rest.partition("\n## ")[0].strip()
 
 
-def build_agent(model: Model) -> Agent:
-    agent = Agent(
+def build_agent(model: AsyncModel) -> AsyncAgent:
+    agent = AsyncAgent(
         model,
         system_prompt=(
             "Use read_python_requirement for Python version questions and "
@@ -67,15 +68,15 @@ def tool_text(messages: tuple[ConversationItem, ...], name: str) -> str:
     raise ValueError(f"Missing text result from {name}")
 
 
-def run_report(agent: Agent) -> ProjectReport:
-    first = agent.run(
+async def run_report(agent: AsyncAgent) -> ProjectReport:
+    first = await agent.run(
         "Use read_python_requirement and return the exact requires-python "
         "specifier, including all operators and version bounds.",
         max_tool_calls=1,
     )
     requirement = tool_text(first.messages, "read_python_requirement")
 
-    second = agent.run(
+    second = await agent.run(
         "Use read_development_checks to find the documented pytest command. "
         "Return only one JSON object with two string fields: requires_python "
         "from the previous tool result and test_command from this one. "
@@ -112,14 +113,14 @@ async def stream_answer(agent: AsyncAgent) -> None:
             print(flush=True)
 
 
-def ask(agent: Agent) -> None:
+async def ask(agent: AsyncAgent) -> None:
     prompt = (
         "What is the minimum supported Python version? Use the project configuration."
     )
     history = ()
 
     while prompt:
-        result = agent.run(prompt, message_history=history, max_tool_calls=1)
+        result = await agent.run(prompt, message_history=history, max_tool_calls=1)
         used_tool = False
         for item in result.messages[len(history) :]:
             if isinstance(item, ToolCall):
@@ -139,8 +140,7 @@ def ask(agent: Agent) -> None:
             break
 
 
-PROVIDERS = {"openai": OpenAIModel, "gemini": GeminiModel}
-ASYNC_PROVIDERS = {"openai": AsyncOpenAIModel, "gemini": AsyncGeminiModel}
+PROVIDERS = {"openai": AsyncOpenAIModel, "gemini": AsyncGeminiModel}
 
 
 def provider_settings(
@@ -154,7 +154,14 @@ def provider_settings(
     return model_name, api_key
 
 
-async def stream_live(provider: str, model_name: str, api_key: str) -> None:
+async def run_live(
+    provider: str,
+    model_name: str,
+    api_key: str,
+    *,
+    report: bool = False,
+    stream: bool = False,
+) -> None:
     attempts = 0
 
     async def count_request(_request: httpx.Request) -> None:
@@ -165,35 +172,17 @@ async def stream_live(provider: str, model_name: str, api_key: str) -> None:
     async with httpx.AsyncClient(
         timeout=30.0, event_hooks={"request": [count_request]}
     ) as client:
-        model = ASYNC_PROVIDERS[provider](model_name, api_key=api_key, client=client)
+        model = PROVIDERS[provider](model_name, api_key=api_key, client=client)
         try:
-            await stream_answer(AsyncAgent(model))
+            if stream:
+                await stream_answer(AsyncAgent(model))
+            elif report:
+                result = await run_report(build_agent(model))
+                print(result.model_dump_json())
+            else:
+                await ask(build_agent(model))
         finally:
             print("HTTP attempts:", attempts, file=sys.stderr)
-
-
-def run_live(
-    provider: str, model_name: str, api_key: str, *, report: bool = False
-) -> None:
-    attempts = 0
-
-    def count_request(_request: httpx.Request) -> None:
-        nonlocal attempts
-        attempts += 1
-
-    diagnostics = sys.stderr if report else sys.stdout
-    print("Model:", model_name, file=diagnostics)
-    model_class = PROVIDERS[provider]
-    with httpx.Client(timeout=30.0, event_hooks={"request": [count_request]}) as client:
-        model = model_class(model_name=model_name, api_key=api_key, client=client)
-        agent = build_agent(model)
-        try:
-            if report:
-                print(run_report(agent).model_dump_json())
-            else:
-                ask(agent)
-        finally:
-            print("HTTP attempts:", attempts, file=diagnostics)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -212,7 +201,7 @@ def main(argv: list[str] | None = None) -> None:
         try:
             if args.provider:
                 model_name, api_key = provider_settings(parser, args.provider)
-                asyncio.run(stream_live(args.provider, model_name, api_key))
+                asyncio.run(run_live(args.provider, model_name, api_key, stream=True))
             else:
                 model = StreamingMockModel("Run tests ", "with less output.")
                 asyncio.run(stream_answer(AsyncAgent(model)))
@@ -227,14 +216,14 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("--report requires --openai or --gemini")
         mock = MockModel("OK")
         agent = build_agent(mock)
-        print(agent.execute_tool("read_python_requirement", {}))
+        print(asyncio.run(agent.execute_tool("read_python_requirement", {})))
         print("Model requests:", len(mock.requests))
         return
 
     model_name, api_key = provider_settings(parser, args.provider)
 
     try:
-        run_live(args.provider, model_name, api_key, report=args.report)
+        asyncio.run(run_live(args.provider, model_name, api_key, report=args.report))
     except (ValueError, RuntimeError, httpx.HTTPError) as exc:
         if not args.report:
             raise
