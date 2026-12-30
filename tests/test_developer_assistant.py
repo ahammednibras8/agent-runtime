@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, patch
 import httpx
 import pytest
 
-from agent_runtime import AsyncAgent
+from agent_runtime import AsyncAgent, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel, StreamingMockModel
 from examples.developer_assistant import main
@@ -31,8 +31,10 @@ def test_registered_tools_read_project_files() -> None:
     model = MockModel("OK")
     agent = main.build_agent(model)
 
-    assert agent.execute_tool("read_python_requirement", {}) == ">=3.12,<3.14"
-    assert agent.execute_tool("read_development_checks", {}) == "pytest -q"
+    requirement = asyncio.run(agent.execute_tool("read_python_requirement", {}))
+    checks = asyncio.run(agent.execute_tool("read_development_checks", {}))
+    assert requirement == ">=3.12,<3.14"
+    assert checks == "pytest -q"
     assert model.requests == []
 
 
@@ -48,7 +50,16 @@ class ScriptedModel:
             ]
         )
 
-    def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+    async def generate_async(self, messages: Sequence[ConversationItem]) -> Message:
+        raise AssertionError("Expected a request with tools")
+
+    async def generate_with_tools_async(
+        self,
+        messages: Sequence[ConversationItem],
+        *,
+        tools: Mapping[str, dict[str, object]],
+    ) -> Message | ToolCall:
+        assert set(tools) == {"read_python_requirement", "read_development_checks"}
         self.requests.append(tuple(messages))
         return next(self.replies)
 
@@ -71,15 +82,15 @@ def test_run_report(reply: str, error: str | None) -> None:
 
     with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as execute:
         if error is None:
-            report = main.run_report(agent)
+            report = asyncio.run(main.run_report(agent))
             assert report.requires_python == ">=3.12,<3.14"
             assert report.test_command == "pytest -q"
         else:
             with pytest.raises(ValueError, match=error):
-                main.run_report(agent)
+                asyncio.run(main.run_report(agent))
 
     assert len(model.requests) == 4
-    assert execute.call_args_list == [
+    assert execute.await_args_list == [
         call("read_python_requirement", {}),
         call("read_development_checks", {}),
     ]
@@ -160,7 +171,7 @@ def test_report_rejects_wrong_command(tmp_path: Path, command: str) -> None:
     model = ScriptedModel(reply)
 
     with pytest.raises(ValueError, match="documented pytest command"):
-        main.run_report(main.build_agent(model))
+        asyncio.run(main.run_report(main.build_agent(model)))
 
     assert len(model.requests) == 4
 
@@ -270,3 +281,43 @@ def test_stream_interruption(
     assert captured.out == "Run tests\n"
     assert captured.err == message + "\n"
     assert len(model.requests) == 1
+
+
+@pytest.mark.usefixtures("project_files")
+def test_follow_up_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel("pytest -q")
+    monkeypatch.setitem(main.PROVIDERS, "openai", Mock(return_value=model))
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    with patch("builtins.input", side_effect=["How do I run tests?", ""]):
+        main.main(["--openai"])
+
+    assert len(model.requests) == 4
+    assert model.requests[2] == model.requests[1] + (
+        Message(Role.ASSISTANT, ">=3.12,<3.14"),
+        Message(Role.USER, "How do I run tests?"),
+    )
+    captured = capsys.readouterr()
+    assert "HTTP attempts: 0" in captured.err
+    output = captured.out
+    assert output.count("Call: py ") == 1
+    assert output.count("Call: tests ") == 1
+    assert "Answer: pytest -q" in output
+
+
+@pytest.mark.usefixtures("project_files")
+def test_ask_limits_tools_per_turn() -> None:
+    model = ScriptedModel("unused")
+    model.replies = iter(
+        [
+            ToolCall("py", "read_python_requirement", {}),
+            ToolCall("tests", "read_development_checks", {}),
+        ]
+    )
+    agent = main.build_agent(model)
+    with patch.object(agent, "execute_tool", wraps=agent.execute_tool) as execute:
+        with pytest.raises(ToolCallLimitError):
+            asyncio.run(main.ask(agent))
+        execute.assert_awaited_once_with("read_python_requirement", {})
