@@ -4,7 +4,7 @@ import os
 import sys
 import tomllib
 from contextlib import aclosing
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
@@ -77,6 +77,16 @@ class Rates(NamedTuple):
     output_per_million: Decimal
 
 
+def parse_rate(value: str) -> Decimal:
+    try:
+        rate = Decimal(value)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("expected a decimal rate") from exc
+    if not rate.is_finite() or rate < 0:
+        raise argparse.ArgumentTypeError("rates must be finite and non-negative")
+    return rate
+
+
 def print_usage(usage: TokenUsage, rates: Rates | None = None) -> None:
     def count(value: int | None) -> str:
         return "unknown" if value is None else str(value)
@@ -95,14 +105,14 @@ def print_usage(usage: TokenUsage, rates: Rates | None = None) -> None:
         print("Estimated cost:", "unknown" if cost is None else cost, file=sys.stderr)
 
 
-async def run_report(agent: AsyncAgent) -> ProjectReport:
+async def run_report(agent: AsyncAgent, rates: Rates | None = None) -> ProjectReport:
     first = await agent.run(
         "Use read_python_requirement and return the exact requires-python "
         "specifier, including all operators and version bounds.",
         max_tool_calls=1,
         timeout=RUN_TIMEOUT,
     )
-    print_usage(first.usage)
+    print_usage(first.usage, rates)
     requirement = tool_text(first.messages, "read_python_requirement")
 
     second = await agent.run(
@@ -114,7 +124,7 @@ async def run_report(agent: AsyncAgent) -> ProjectReport:
         max_tool_calls=1,
         timeout=RUN_TIMEOUT,
     )
-    print_usage(second.usage)
+    print_usage(second.usage, rates)
     report = second.parse_output(ProjectReport)
     new_messages = second.messages[len(first.messages) :]
     checks = tool_text(new_messages, "read_development_checks")
@@ -144,7 +154,7 @@ async def stream_answer(agent: AsyncAgent) -> None:
             print(flush=True)
 
 
-async def ask(agent: AsyncAgent) -> None:
+async def ask(agent: AsyncAgent, rates: Rates | None = None) -> None:
     prompt = (
         "What is the minimum supported Python version? Use the project configuration."
     )
@@ -154,7 +164,7 @@ async def ask(agent: AsyncAgent) -> None:
         result = await agent.run(
             prompt, message_history=history, max_tool_calls=1, timeout=RUN_TIMEOUT
         )
-        print_usage(result.usage)
+        print_usage(result.usage, rates)
         used_tool = False
         for item in result.messages[len(history) :]:
             if isinstance(item, ToolCall):
@@ -195,6 +205,7 @@ async def run_live(
     *,
     report: bool = False,
     stream: bool = False,
+    rates: Rates | None = None,
 ) -> None:
     attempts = 0
 
@@ -211,10 +222,10 @@ async def run_live(
             if stream:
                 await stream_answer(AsyncAgent(model))
             elif report:
-                result = await run_report(build_agent(model))
+                result = await run_report(build_agent(model), rates)
                 print(result.model_dump_json())
             else:
-                await ask(build_agent(model))
+                await ask(build_agent(model), rates)
         finally:
             print("HTTP attempts:", attempts, file=sys.stderr)
 
@@ -229,7 +240,17 @@ def main(argv: list[str] | None = None) -> None:
         group.add_argument(
             f"--{name}", dest="provider", action="store_const", const=name
         )
+    parser.add_argument(
+        "--rates",
+        nargs=2,
+        type=parse_rate,
+        metavar=("INPUT", "OUTPUT"),
+        help="Input and output prices per million tokens in the same currency",
+    )
     args = parser.parse_args(argv)
+    rates = Rates(*args.rates) if args.rates is not None else None
+    if rates is not None and (args.stream or not args.provider):
+        parser.error("--rates requires a provider and cannot be used with --stream")
 
     if args.stream:
         try:
@@ -257,7 +278,11 @@ def main(argv: list[str] | None = None) -> None:
     model_name, api_key = provider_settings(parser, args.provider)
 
     try:
-        asyncio.run(run_live(args.provider, model_name, api_key, report=args.report))
+        asyncio.run(
+            run_live(
+                args.provider, model_name, api_key, report=args.report, rates=rates
+            )
+        )
     except RunTimeoutError:
         parser.exit(1, f"Run timed out after {RUN_TIMEOUT:g} seconds.\n")
     except (ValueError, RuntimeError, httpx.HTTPError) as exc:
