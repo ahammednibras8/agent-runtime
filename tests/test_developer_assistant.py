@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -373,3 +374,22 @@ def test_usage_preserves_zero(capsys: pytest.CaptureFixture[str]) -> None:
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "Tokens: input=0 output=unknown total=unknown\n"
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (TokenUsage(10, 3, 13), "0.000044"),
+        (TokenUsage(0, 0, 0), "0"),
+        (TokenUsage(10, None, None), "unknown"),
+        (TokenUsage(10, 3, 15), "unknown"),
+    ],
+)
+def test_estimated_cost(
+    usage: TokenUsage, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main.print_usage(usage, main.Rates(Decimal("2"), Decimal("8")))
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.endswith(f"Estimated cost: {expected}\n")
