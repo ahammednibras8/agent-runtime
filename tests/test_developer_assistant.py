@@ -4,6 +4,7 @@ from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+import httpx
 import pytest
 
 from agent_runtime import AsyncAgent
@@ -193,3 +194,34 @@ def test_stream_rejects_conflicts(
 
     assert exc.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        (ValueError("missing completion"), 1, "Stream interrupted: missing completion"),
+        (httpx.ReadError("disconnected"), 1, "Stream interrupted: disconnected"),
+        (KeyboardInterrupt(), 130, "Stream interrupted by user."),
+    ],
+)
+def test_stream_interruption(
+    error: BaseException, code: int, message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class InterruptedModel(StreamingMockModel):
+        async def stream_async(
+            self, messages: Sequence[ConversationItem]
+        ) -> AsyncGenerator[str]:
+            self.requests.append(tuple(messages))
+            yield "Run tests"
+            raise error
+
+    model = InterruptedModel()
+    with patch.object(main, "StreamingMockModel", return_value=model):
+        with pytest.raises(SystemExit) as exc:
+            main.main(["--stream"])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == code
+    assert captured.out == "Run tests\n"
+    assert captured.err == message + "\n"
+    assert len(model.requests) == 1
