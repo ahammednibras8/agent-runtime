@@ -13,8 +13,8 @@ from pydantic import BaseModel
 from agent_runtime import Agent, AsyncAgent
 from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
 from agent_runtime.models import MockModel, Model, StreamingMockModel
-from agent_runtime.providers.gemini import GeminiModel
-from agent_runtime.providers.openai import OpenAIModel
+from agent_runtime.providers.gemini import AsyncGeminiModel, GeminiModel
+from agent_runtime.providers.openai import AsyncOpenAIModel, OpenAIModel
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -140,6 +140,36 @@ def ask(agent: Agent) -> None:
 
 
 PROVIDERS = {"openai": OpenAIModel, "gemini": GeminiModel}
+ASYNC_PROVIDERS = {"openai": AsyncOpenAIModel, "gemini": AsyncGeminiModel}
+
+
+def provider_settings(
+    parser: argparse.ArgumentParser, provider: str
+) -> tuple[str, str]:
+    prefix = provider.upper()
+    model_name = os.getenv(f"{prefix}_MODEL")
+    api_key = os.getenv(f"{prefix}_API_KEY")
+    if not model_name or not api_key:
+        parser.error(f"--{provider} requires {prefix}_MODEL and {prefix}_API_KEY")
+    return model_name, api_key
+
+
+async def stream_live(provider: str, model_name: str, api_key: str) -> None:
+    attempts = 0
+
+    async def count_request(_request: httpx.Request) -> None:
+        nonlocal attempts
+        attempts += 1
+
+    print("Model:", model_name, file=sys.stderr)
+    async with httpx.AsyncClient(
+        timeout=30.0, event_hooks={"request": [count_request]}
+    ) as client:
+        model = ASYNC_PROVIDERS[provider](model_name, api_key=api_key, client=client)
+        try:
+            await stream_answer(AsyncAgent(model))
+        finally:
+            print("HTTP attempts:", attempts, file=sys.stderr)
 
 
 def run_live(
@@ -170,7 +200,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--report", action="store_true", help="Print a JSON report")
-    mode.add_argument("--stream", action="store_true", help="Stream an offline answer")
+    mode.add_argument("--stream", action="store_true", help="Stream a text answer")
     group = parser.add_mutually_exclusive_group()
     for name in PROVIDERS:
         group.add_argument(
@@ -179,11 +209,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     if args.stream:
-        if args.provider:
-            parser.error("--stream is currently offline only")
-        model = StreamingMockModel("Run tests ", "with less output.")
         try:
-            asyncio.run(stream_answer(AsyncAgent(model)))
+            if args.provider:
+                model_name, api_key = provider_settings(parser, args.provider)
+                asyncio.run(stream_live(args.provider, model_name, api_key))
+            else:
+                model = StreamingMockModel("Run tests ", "with less output.")
+                asyncio.run(stream_answer(AsyncAgent(model)))
         except KeyboardInterrupt:
             parser.exit(130, "Stream interrupted by user.\n")
         except (ValueError, RuntimeError, httpx.HTTPError) as exc:
@@ -199,11 +231,7 @@ def main(argv: list[str] | None = None) -> None:
         print("Model requests:", len(mock.requests))
         return
 
-    prefix = args.provider.upper()
-    model_name = os.getenv(f"{prefix}_MODEL")
-    api_key = os.getenv(f"{prefix}_API_KEY")
-    if not model_name or not api_key:
-        parser.error(f"--{args.provider} requires {prefix}_MODEL and {prefix}_API_KEY")
+    model_name, api_key = provider_settings(parser, args.provider)
 
     try:
         run_live(args.provider, model_name, api_key, report=args.report)

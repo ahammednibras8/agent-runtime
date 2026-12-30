@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Sequence
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
@@ -185,15 +186,59 @@ def test_stream_prints_first_piece_early(capsys: pytest.CaptureFixture[str]) -> 
     assert capsys.readouterr().out == "quietly.\n"
 
 
-@pytest.mark.parametrize("flag", ["--report", "--openai", "--gemini"])
-def test_stream_rejects_conflicts(
-    flag: str, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_stream_rejects_report(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exc:
-        main.main(["--stream", flag])
+        main.main(["--stream", "--report"])
 
     assert exc.value.code == 2
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("complete", [True, False])
+def test_provider_stream(
+    provider: str,
+    complete: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(f"{provider.upper()}_MODEL", "test-model")
+    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "dummy")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert body["stream"] is True
+        assert "tools" not in body
+        if provider == "openai":
+            text = 'data: {"type":"response.output_text.delta","delta":"Run tests"}\n\n'
+            end = 'data: {"type":"response.completed"}\n\n'
+        else:
+            text = (
+                'data: {"event_type":"step.start","index":0,'
+                '"step":{"type":"model_output"}}\n\n'
+                'data: {"event_type":"step.delta","index":0,'
+                '"delta":{"type":"text","text":"Run tests"}}\n\n'
+            )
+            end = (
+                'data: {"event_type":"interaction.completed",'
+                '"interaction":{"status":"completed"}}\n\n'
+            )
+        return httpx.Response(200, text=text + end if complete else text)
+
+    client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    args = [f"--{provider}", "--stream"]
+    if complete:
+        main.main(args)
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main.main(args)
+        assert exc.value.code == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == "Run tests\n"
+    assert "Model: test-model\nHTTP attempts: 1\n" in captured.err
+    assert ("Stream interrupted:" in captured.err) is not complete
 
 
 @pytest.mark.parametrize(
