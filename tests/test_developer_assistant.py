@@ -1,12 +1,14 @@
+import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
 
+from agent_runtime import AsyncAgent
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
-from agent_runtime.models import MockModel
+from agent_runtime.models import MockModel, StreamingMockModel
 from examples.developer_assistant import main
 
 
@@ -159,3 +161,35 @@ def test_report_rejects_wrong_command(tmp_path: Path, command: str) -> None:
         main.run_report(main.build_agent(model))
 
     assert len(model.requests) == 4
+
+
+def test_stream_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    main.main(["--stream"])
+
+    captured = capsys.readouterr()
+    assert captured.out == "Run tests with less output.\n"
+    assert captured.err == ""
+
+
+def test_stream_prints_first_piece_early(capsys: pytest.CaptureFixture[str]) -> None:
+    class Model(StreamingMockModel):
+        async def stream_async(
+            self, messages: Sequence[ConversationItem]
+        ) -> AsyncGenerator[str]:
+            yield "Run tests "
+            assert capsys.readouterr().out == "Run tests "
+            yield "quietly."
+
+    asyncio.run(main.stream_answer(AsyncAgent(Model())))
+    assert capsys.readouterr().out == "quietly.\n"
+
+
+@pytest.mark.parametrize("flag", ["--report", "--openai", "--gemini"])
+def test_stream_rejects_conflicts(
+    flag: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--stream", flag])
+
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""

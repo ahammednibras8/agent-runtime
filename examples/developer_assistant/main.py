@@ -1,16 +1,18 @@
 import argparse
+import asyncio
 import os
 import sys
 import tomllib
+from contextlib import aclosing
 from itertools import pairwise
 from pathlib import Path
 
 import httpx
 from pydantic import BaseModel
 
-from agent_runtime import Agent
+from agent_runtime import Agent, AsyncAgent
 from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
-from agent_runtime.models import MockModel, Model
+from agent_runtime.models import MockModel, Model, StreamingMockModel
 from agent_runtime.providers.gemini import GeminiModel
 from agent_runtime.providers.openai import OpenAIModel
 
@@ -98,6 +100,13 @@ def run_report(agent: Agent) -> ProjectReport:
     return report
 
 
+async def stream_answer(agent: AsyncAgent) -> None:
+    async with aclosing(agent.stream("What does pytest -q do?")) as stream:
+        async for piece in stream:
+            print(piece, end="", flush=True)
+    print()
+
+
 def ask(agent: Agent) -> None:
     prompt = (
         "What is the minimum supported Python version? Use the project configuration."
@@ -154,13 +163,22 @@ def run_live(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--report", action="store_true", help="Print a JSON report")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--report", action="store_true", help="Print a JSON report")
+    mode.add_argument("--stream", action="store_true", help="Stream an offline answer")
     group = parser.add_mutually_exclusive_group()
     for name in PROVIDERS:
         group.add_argument(
             f"--{name}", dest="provider", action="store_const", const=name
         )
     args = parser.parse_args(argv)
+
+    if args.stream:
+        if args.provider:
+            parser.error("--stream is currently offline only")
+        model = StreamingMockModel("Run tests ", "with less output.")
+        asyncio.run(stream_answer(AsyncAgent(model)))
+        return
 
     if not args.provider:
         if args.report:
