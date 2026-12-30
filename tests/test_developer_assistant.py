@@ -142,7 +142,7 @@ def test_report_cli(
     monkeypatch.setitem(main.PROVIDERS, provider, Mock(return_value=model))
     monkeypatch.setenv(f"{provider.upper()}_MODEL", "test-model")
     monkeypatch.setenv(f"{provider.upper()}_API_KEY", "dummy")
-    args = [f"--{provider}", "--report"]
+    args = [f"--{provider}", "--report", "--rates", "2", "8"]
 
     if success:
         main.main(args)
@@ -161,6 +161,9 @@ def test_report_cli(
 
     assert "Model: test-model" in captured.err
     assert "HTTP attempts: 0" in captured.err
+    assert "Estimated cost: 0.000044\n" in captured.err
+    assert "Estimated cost: unknown\n" in captured.err
+    assert "Estimated cost:" not in captured.out
     assert "Tokens: input=10 output=3 total=13" in captured.err
     assert "Tokens: input=unknown output=unknown total=unknown" in captured.err
     assert len(model.requests) == 4
@@ -298,7 +301,7 @@ def test_follow_up_cli(
     monkeypatch.setenv("OPENAI_MODEL", "test-model")
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
     with patch("builtins.input", side_effect=["How do I run tests?", ""]):
-        main.main(["--openai"])
+        main.main(["--openai", "--rates", "2", "8"])
 
     assert len(model.requests) == 4
     assert model.requests[2] == model.requests[1] + (
@@ -307,6 +310,9 @@ def test_follow_up_cli(
     )
     captured = capsys.readouterr()
     assert "HTTP attempts: 0" in captured.err
+    assert "Estimated cost: 0.000044\n" in captured.err
+    assert "Estimated cost: unknown\n" in captured.err
+    assert "Estimated cost:" not in captured.out
     assert "Tokens: input=10 output=3 total=13" in captured.err
     assert "Tokens: input=unknown output=unknown total=unknown" in captured.err
     output = captured.out
@@ -393,3 +399,24 @@ def test_estimated_cost(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.endswith(f"Estimated cost: {expected}\n")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--openai", "--rates", "2"],
+        ["--openai", "--rates", "-1", "8"],
+        ["--openai", "--rates", "2", "NaN"],
+        ["--openai", "--rates", "bad", "8"],
+        ["--openai", "--stream", "--rates", "2", "8"],
+        ["--rates", "2", "8"],
+    ],
+)
+def test_invalid_rates(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with patch.object(main, "provider_settings") as settings:
+        with pytest.raises(SystemExit) as exc:
+            main.main(args)
+        settings.assert_not_called()
+
+    assert exc.value.code == 2
+    assert capsys.readouterr().out == ""
