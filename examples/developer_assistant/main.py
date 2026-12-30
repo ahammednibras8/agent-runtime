@@ -15,6 +15,7 @@ from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
 from agent_runtime.models import AsyncModel, MockModel, StreamingMockModel
 from agent_runtime.providers.gemini import AsyncGeminiModel
 from agent_runtime.providers.openai import AsyncOpenAIModel
+from agent_runtime.usage import TokenUsage
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUN_TIMEOUT = 30.0
@@ -69,6 +70,17 @@ def tool_text(messages: tuple[ConversationItem, ...], name: str) -> str:
     raise ValueError(f"Missing text result from {name}")
 
 
+def print_usage(usage: TokenUsage) -> None:
+    def count(value: int | None) -> str:
+        return "unknown" if value is None else str(value)
+
+    print(
+        f"Tokens: input={count(usage.input_tokens)} "
+        f"output={count(usage.output_tokens)} total={count(usage.total_tokens)}",
+        file=sys.stderr,
+    )
+
+
 async def run_report(agent: AsyncAgent) -> ProjectReport:
     first = await agent.run(
         "Use read_python_requirement and return the exact requires-python "
@@ -76,6 +88,7 @@ async def run_report(agent: AsyncAgent) -> ProjectReport:
         max_tool_calls=1,
         timeout=RUN_TIMEOUT,
     )
+    print_usage(first.usage)
     requirement = tool_text(first.messages, "read_python_requirement")
 
     second = await agent.run(
@@ -87,6 +100,7 @@ async def run_report(agent: AsyncAgent) -> ProjectReport:
         max_tool_calls=1,
         timeout=RUN_TIMEOUT,
     )
+    print_usage(second.usage)
     report = second.parse_output(ProjectReport)
     new_messages = second.messages[len(first.messages) :]
     checks = tool_text(new_messages, "read_development_checks")
@@ -126,6 +140,7 @@ async def ask(agent: AsyncAgent) -> None:
         result = await agent.run(
             prompt, message_history=history, max_tool_calls=1, timeout=RUN_TIMEOUT
         )
+        print_usage(result.usage)
         used_tool = False
         for item in result.messages[len(history) :]:
             if isinstance(item, ToolCall):
