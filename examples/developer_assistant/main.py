@@ -10,13 +10,14 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel
 
-from agent_runtime import AsyncAgent
+from agent_runtime import AsyncAgent, RunTimeoutError
 from agent_runtime.messages import ConversationItem, ToolCall, ToolResult
 from agent_runtime.models import AsyncModel, MockModel, StreamingMockModel
 from agent_runtime.providers.gemini import AsyncGeminiModel
 from agent_runtime.providers.openai import AsyncOpenAIModel
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+RUN_TIMEOUT = 30.0
 
 
 class ProjectReport(BaseModel, extra="forbid"):
@@ -73,6 +74,7 @@ async def run_report(agent: AsyncAgent) -> ProjectReport:
         "Use read_python_requirement and return the exact requires-python "
         "specifier, including all operators and version bounds.",
         max_tool_calls=1,
+        timeout=RUN_TIMEOUT,
     )
     requirement = tool_text(first.messages, "read_python_requirement")
 
@@ -83,6 +85,7 @@ async def run_report(agent: AsyncAgent) -> ProjectReport:
         "Copy both values exactly. Do not use Markdown.",
         message_history=first.messages,
         max_tool_calls=1,
+        timeout=RUN_TIMEOUT,
     )
     report = second.parse_output(ProjectReport)
     new_messages = second.messages[len(first.messages) :]
@@ -120,7 +123,9 @@ async def ask(agent: AsyncAgent) -> None:
     history = ()
 
     while prompt:
-        result = await agent.run(prompt, message_history=history, max_tool_calls=1)
+        result = await agent.run(
+            prompt, message_history=history, max_tool_calls=1, timeout=RUN_TIMEOUT
+        )
         used_tool = False
         for item in result.messages[len(history) :]:
             if isinstance(item, ToolCall):
@@ -224,6 +229,8 @@ def main(argv: list[str] | None = None) -> None:
 
     try:
         asyncio.run(run_live(args.provider, model_name, api_key, report=args.report))
+    except RunTimeoutError:
+        parser.exit(1, f"Run timed out after {RUN_TIMEOUT:g} seconds.\n")
     except (ValueError, RuntimeError, httpx.HTTPError) as exc:
         if not args.report:
             raise
