@@ -4,8 +4,10 @@ import os
 import sys
 import tomllib
 from contextlib import aclosing
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 from pydantic import BaseModel
@@ -70,7 +72,12 @@ def tool_text(messages: tuple[ConversationItem, ...], name: str) -> str:
     raise ValueError(f"Missing text result from {name}")
 
 
-def print_usage(usage: TokenUsage) -> None:
+class Rates(NamedTuple):
+    input_per_million: Decimal
+    output_per_million: Decimal
+
+
+def print_usage(usage: TokenUsage, rates: Rates | None = None) -> None:
     def count(value: int | None) -> str:
         return "unknown" if value is None else str(value)
 
@@ -79,6 +86,13 @@ def print_usage(usage: TokenUsage) -> None:
         f"output={count(usage.output_tokens)} total={count(usage.total_tokens)}",
         file=sys.stderr,
     )
+
+    if rates is not None:
+        cost = usage.estimate_cost(
+            input_per_million=rates.input_per_million,
+            output_per_million=rates.output_per_million,
+        )
+        print("Estimated cost:", "unknown" if cost is None else cost, file=sys.stderr)
 
 
 async def run_report(agent: AsyncAgent) -> ProjectReport:
