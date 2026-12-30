@@ -101,10 +101,15 @@ def run_report(agent: Agent) -> ProjectReport:
 
 
 async def stream_answer(agent: AsyncAgent) -> None:
-    async with aclosing(agent.stream("What does pytest -q do?")) as stream:
-        async for piece in stream:
-            print(piece, end="", flush=True)
-    print()
+    started = False
+    try:
+        async with aclosing(agent.stream("What does pytest -q do?")) as stream:
+            async for piece in stream:
+                print(piece, end="", flush=True)
+                started = True
+    finally:
+        if started:
+            print(flush=True)
 
 
 def ask(agent: Agent) -> None:
@@ -177,7 +182,12 @@ def main(argv: list[str] | None = None) -> None:
         if args.provider:
             parser.error("--stream is currently offline only")
         model = StreamingMockModel("Run tests ", "with less output.")
-        asyncio.run(stream_answer(AsyncAgent(model)))
+        try:
+            asyncio.run(stream_answer(AsyncAgent(model)))
+        except KeyboardInterrupt:
+            parser.exit(130, "Stream interrupted by user.\n")
+        except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+            parser.exit(1, f"Stream interrupted: {exc}\n")
         return
 
     if not args.provider:
