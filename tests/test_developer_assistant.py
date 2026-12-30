@@ -11,6 +11,7 @@ import pytest
 from agent_runtime import AsyncAgent, ToolCallLimitError
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall
 from agent_runtime.models import MockModel, StreamingMockModel
+from agent_runtime.usage import TokenUsage
 from examples.developer_assistant import main
 
 
@@ -43,8 +44,10 @@ class ScriptedModel:
         self.requests: list[tuple[ConversationItem, ...]] = []
         self.replies = iter(
             [
-                ToolCall("py", "read_python_requirement", {}),
-                Message(Role.ASSISTANT, ">=3.12,<3.14"),
+                ToolCall(
+                    "py", "read_python_requirement", {}, usage=TokenUsage(4, 1, 5)
+                ),
+                Message(Role.ASSISTANT, ">=3.12,<3.14", usage=TokenUsage(6, 2, 8)),
                 ToolCall("tests", "read_development_checks", {}),
                 Message(Role.ASSISTANT, reply),
             ]
@@ -157,6 +160,8 @@ def test_report_cli(
 
     assert "Model: test-model" in captured.err
     assert "HTTP attempts: 0" in captured.err
+    assert "Tokens: input=10 output=3 total=13" in captured.err
+    assert "Tokens: input=unknown output=unknown total=unknown" in captured.err
     assert len(model.requests) == 4
 
 
@@ -301,6 +306,8 @@ def test_follow_up_cli(
     )
     captured = capsys.readouterr()
     assert "HTTP attempts: 0" in captured.err
+    assert "Tokens: input=10 output=3 total=13" in captured.err
+    assert "Tokens: input=unknown output=unknown total=unknown" in captured.err
     output = captured.out
     assert output.count("Call: py ") == 1
     assert output.count("Call: tests ") == 1
@@ -358,3 +365,11 @@ def test_run_timeout(
     assert captured.out == ""
     assert "Run timed out after 0.1 seconds." in captured.err
     assert len(model.requests) == slow_request
+
+
+def test_usage_preserves_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    main.print_usage(TokenUsage(0, None, None))
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "Tokens: input=0 output=unknown total=unknown\n"
