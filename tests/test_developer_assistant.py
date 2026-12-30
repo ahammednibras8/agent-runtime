@@ -321,3 +321,40 @@ def test_ask_limits_tools_per_turn() -> None:
         with pytest.raises(ToolCallLimitError):
             asyncio.run(main.ask(agent))
         execute.assert_awaited_once_with("read_python_requirement", {})
+
+
+@pytest.mark.usefixtures("project_files")
+@pytest.mark.parametrize("report,slow_request", [(False, 1), (True, 1), (True, 3)])
+def test_run_timeout(
+    report: bool,
+    slow_request: int,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class SlowModel(ScriptedModel):
+        async def generate_with_tools_async(
+            self,
+            messages: Sequence[ConversationItem],
+            *,
+            tools: Mapping[str, dict[str, object]],
+        ) -> Message | ToolCall:
+            reply = await super().generate_with_tools_async(messages, tools=tools)
+            if len(self.requests) == slow_request:
+                await asyncio.sleep(1)
+                raise AssertionError("Run deadline was not enforced")
+            return reply
+
+    model = SlowModel("unused")
+    monkeypatch.setitem(main.PROVIDERS, "openai", Mock(return_value=model))
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setattr(main, "RUN_TIMEOUT", 0.1)
+
+    with pytest.raises(SystemExit) as exc:
+        main.main(["--openai", "--report"] if report else ["--openai"])
+
+    captured = capsys.readouterr()
+    assert exc.value.code == 1
+    assert captured.out == ""
+    assert "Run timed out after 0.1 seconds." in captured.err
+    assert len(model.requests) == slow_request
