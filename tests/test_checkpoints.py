@@ -47,3 +47,27 @@ def test_retry_cannot_replace_completed_step(retry_step: int) -> None:
         save_checkpoint(conn, "a", retry_step, {"result": "retry"})
 
         assert load_checkpoint(conn, "a") == (2, {"result": "original"})
+
+
+def test_failed_write_preserves_previous_checkpoint(tmp_path: Path) -> None:
+    db = tmp_path / "checkpoints.db"
+
+    with closing(sqlite3.connect(db)) as conn:
+        initialize_db(conn)
+        save_checkpoint(conn, "a", 1, {"result": "original"})
+
+        conn.execute("""
+            CREATE TEMP TRIGGER fail_update
+            AFTER UPDATE ON checkpoints
+            BEGIN
+                SELECT RAISE(FAIL, 'simulated write failure');
+            END
+        """)
+
+        with pytest.raises(sqlite3.IntegrityError, match="simulated write failure"):
+            save_checkpoint(conn, "a", 2, {"result": "new"})
+
+        assert load_checkpoint(conn, "a") == (1, {"result": "original"})
+
+    with closing(sqlite3.connect(db)) as conn:
+        assert load_checkpoint(conn, "a") == (1, {"result": "original"})
