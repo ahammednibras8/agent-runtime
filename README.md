@@ -15,7 +15,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 - [Stream text offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini). If a stream fails, treat any text already displayed as partial. The SDK never retries a stream.
 - Read [token usage](#read-token-usage-for-one-run) after a completed run and [estimate its cost](#estimate-the-cost-of-a-run) with your own rates.
 
-Interrupted runs cannot resume from a checkpoint. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
+You can try [SQLite checkpoint storage](#verify-sqlite-checkpoints-offline) from a source checkout ahead of v0.4. Agents cannot yet save or resume runs automatically. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
@@ -997,6 +997,46 @@ The [Gemini adapter tests](tests/test_gemini.py) use `httpx.MockTransport` witho
 ```bash
 uv run --offline --locked pytest -W error -q tests/test_gemini.py
 ```
+
+### Verify SQLite checkpoints offline
+
+Run this from the repository root after `uv sync --locked`. The first Python process saves two steps and exits. The second reads the same temporary SQLite file and checks both the step number and the saved state.
+
+```bash
+(
+set -e
+db=$(mktemp)
+trap 'rm -f "$db"' EXIT
+
+uv run --offline --locked python - "$db" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+
+from agent_runtime.checkpoints import initialize_db, save_checkpoint
+
+with closing(sqlite3.connect(sys.argv[1])) as conn:
+    initialize_db(conn)
+    save_checkpoint(conn, "demo", 1, {"status": "started"})
+    save_checkpoint(conn, "demo", 2, {"status": "ready"})
+PY
+
+uv run --offline --locked python - "$db" <<'PY'
+import sqlite3
+import sys
+from contextlib import closing
+
+from agent_runtime.checkpoints import load_checkpoint
+
+with closing(sqlite3.connect(sys.argv[1])) as conn:
+    checkpoint = load_checkpoint(conn, "demo")
+    assert checkpoint == (2, {"status": "ready"}), checkpoint
+print("Recovered step 2")
+PY
+)
+```
+
+Expect `Recovered step 2`. Each run keeps one checkpoint. Only a higher step number replaces it. Loading an unknown run returns `None`.
 
 ## Development checks
 
