@@ -1,7 +1,14 @@
 import json
 
-from agent_runtime.checkpoint_codec import decode_message, encode_message
-from agent_runtime.messages import Message, Role
+import pytest
+
+from agent_runtime.checkpoint_codec import (
+    decode_message,
+    decode_tool_call,
+    encode_message,
+    encode_tool_call,
+)
+from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.usage import TokenUsage
 
 
@@ -24,3 +31,26 @@ def test_message_preserves_partial_usage() -> None:
     restored = decode_message(json.loads(saved))
 
     assert restored.usage == usage
+
+
+def test_tool_call_round_trip() -> None:
+    call = ToolCall(
+        "call_1",
+        "lookup_payment",
+        {"payment_id": "pay_42", "options": {"fields": ["status"]}},
+        usage=TokenUsage(150, None, 155),
+    )
+
+    saved = json.dumps(encode_tool_call(call), allow_nan=False)
+    restored = decode_tool_call(json.loads(saved))
+
+    assert restored == call
+    assert restored.usage == call.usage
+
+
+@pytest.mark.parametrize("value", [("status",), {1: "paid"}, float("nan")])
+def test_tool_call_rejects_lossy_arguments(value: object) -> None:
+    call = ToolCall("call_1", "lookup_payment", {"options": [value]})
+
+    with pytest.raises(ValueError):
+        encode_tool_call(call)

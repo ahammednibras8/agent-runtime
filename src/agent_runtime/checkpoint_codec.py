@@ -1,6 +1,7 @@
+import math
 from typing import cast
 
-from agent_runtime.messages import Message, Role
+from agent_runtime.messages import Message, Role, ToolCall
 from agent_runtime.usage import TokenUsage
 
 
@@ -27,22 +28,28 @@ def _decode_usage(value: object) -> TokenUsage | None:
     )
 
 
+def _usage_fields(usage: TokenUsage | None) -> dict[str, object]:
+    if usage is None:
+        return {}
+    return {
+        "usage": {
+            "input_tokens": _count(usage.input_tokens),
+            "output_tokens": _count(usage.output_tokens),
+            "total_tokens": _count(usage.total_tokens),
+        }
+    }
+
+
 def encode_message(message: Message) -> dict[str, object]:
     if type(message) is not Message:
         raise ValueError("Only plain messages are supported")
 
-    data: dict[str, object] = {
+    return {
         "type": "message",
         "role": message.role.value,
         "content": message.content,
+        **_usage_fields(message.usage),
     }
-    if message.usage is not None:
-        data["usage"] = {
-            "input_tokens": _count(message.usage.input_tokens),
-            "output_tokens": _count(message.usage.output_tokens),
-            "total_tokens": _count(message.usage.total_tokens),
-        }
-    return data
 
 
 def decode_message(data: dict[str, object]) -> Message:
@@ -56,3 +63,61 @@ def decode_message(data: dict[str, object]) -> Message:
             return Message(Role(role), content, usage=_decode_usage(rest.get("usage")))
         case _:
             raise ValueError("Invalid message record")
+
+
+def _json_value(value: object) -> object:
+    if value is None or type(value) in (bool, int, str):
+        return value
+    if type(value) is float and math.isfinite(value):
+        return value
+    if type(value) is list:
+        return [_json_value(item) for item in cast(list[object], value)]
+    if type(value) is dict:
+        result: dict[str, object] = {}
+        for key, item in cast(dict[object, object], value).items():
+            if type(key) is not str:
+                raise ValueError("JSON object keys must be strings")
+            result[key] = _json_value(item)
+        return result
+    raise ValueError("Value cannot round-trip through JSON")
+
+
+def _arguments(value: object) -> dict[str, object]:
+    try:
+        arguments = _json_value(value)
+    except RecursionError as exc:
+        raise ValueError("Circular or deeply nested arguments") from exc
+    if not isinstance(arguments, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    return cast(dict[str, object], arguments)
+
+
+def encode_tool_call(call: ToolCall) -> dict[str, object]:
+    if type(call) is not ToolCall:
+        raise ValueError("Only plain tool calls are supported")
+    return {
+        "type": "tool_call",
+        "call_id": call.call_id,
+        "name": call.name,
+        "arguments": _arguments(call.arguments),
+        **_usage_fields(call.usage),
+    }
+
+
+def decode_tool_call(data: dict[str, object]) -> ToolCall:
+    match data:
+        case {
+            "type": "tool_call",
+            "call_id": str(call_id),
+            "name": str(name),
+            "arguments": arguments,
+            **rest,
+        } if rest.keys() <= {"usage"}:
+            return ToolCall(
+                call_id,
+                name,
+                _arguments(arguments),
+                usage=_decode_usage(rest.get("usage")),
+            )
+        case _:
+            raise ValueError("Invalid tool call record")
