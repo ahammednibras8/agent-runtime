@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0
+
+Use `AsyncAgent.run()` to await a complete answer or `AsyncAgent.stream()` to display text as it arrives. Both support OpenAI Responses and Gemini Interactions. The synchronous `Agent` remains available.
+
+### Added
+
+- Register async tools with `@agent.tool`. Within a run, `AsyncAgent` validates and awaits one tool call at a time and sends the result back to the model.
+- Set `max_concurrency` to limit active runs and streams on one agent. Set `timeout` on `AsyncAgent.run()` to share one deadline across queueing, model requests, retry delays and tools.
+- Enable `max_retries` on either async provider adapter to retry connection failures, connect timeouts and HTTP 503 responses during `run()`. A retry resends the failed model request with any completed tool results. Retries are off by default and can incur additional charges.
+- Read `result.usage` after a synchronous or async run. Missing token counts stay unknown. Call `result.usage.estimate_cost()` with your own input and output rates per million tokens to estimate the cost.
+
+### Changed
+
+- Both agents raise `ToolCallLimitError` (a subclass of `RuntimeError`) before executing a tool beyond the limit. An expired async run deadline raises `RunTimeoutError` (a subclass of `TimeoutError`).
+- The [developer assistant](examples/developer_assistant/README.md) now runs asynchronously, supports `--stream` and accepts optional pricing with `--rates`. In `--report` mode it prints validated JSON only after the HTTP client closes successfully.
+
+### Limitations
+
+- Streaming yields text only. It skips tools and returns no transcript or usage report. If a stream fails, any text already displayed is partial. The SDK does not retry the stream or replay its output.
+- Interrupted runs have no durable checkpoint. Restarting a run can repeat tool side effects.
+
 ## 0.2.0
 
 Agent Runtime's first release combines the Python SDK and a [developer assistant](examples/developer_assistant/README.md) that reads project files. It requires Python 3.13 or newer. See the [installation instructions](README.md#install-the-release-wheel) for the wheel and example.
