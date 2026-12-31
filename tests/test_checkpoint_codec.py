@@ -1,4 +1,5 @@
 import json
+from typing import cast
 
 import pytest
 
@@ -54,3 +55,27 @@ def test_tool_call_rejects_lossy_arguments(value: object) -> None:
 
     with pytest.raises(ValueError):
         encode_tool_call(call)
+
+
+@pytest.mark.parametrize(
+    ("call_id", "name", "field"),
+    [
+        ("   ", "lookup_payment", "call_id"),
+        ("call_1", "", "name"),
+        (1, "lookup_payment", "call_id"),
+        ("call_1", None, "name"),
+    ],
+)
+def test_invalid_tool_identifiers(call_id: object, name: object, field: str) -> None:
+    call = ToolCall(cast(str, call_id), cast(str, name), {})
+    record: dict[str, object] = {
+        "type": "tool_call",
+        "call_id": call_id,
+        "name": name,
+        "arguments": {},
+    }
+
+    with pytest.raises(ValueError, match=field):
+        encode_tool_call(call)
+    with pytest.raises(ValueError, match=field):
+        decode_tool_call(record)

@@ -92,13 +92,19 @@ def _arguments(value: object) -> dict[str, object]:
     return cast(dict[str, object], arguments)
 
 
+def _identifier(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Expected a non-empty {field}")
+    return value
+
+
 def encode_tool_call(call: ToolCall) -> dict[str, object]:
     if type(call) is not ToolCall:
         raise ValueError("Only plain tool calls are supported")
     return {
         "type": "tool_call",
-        "call_id": call.call_id,
-        "name": call.name,
+        "call_id": _identifier(call.call_id, "call_id"),
+        "name": _identifier(call.name, "name"),
         "arguments": _arguments(call.arguments),
         **_usage_fields(call.usage),
     }
@@ -108,14 +114,14 @@ def decode_tool_call(data: dict[str, object]) -> ToolCall:
     match data:
         case {
             "type": "tool_call",
-            "call_id": str(call_id),
-            "name": str(name),
+            "call_id": call_id,
+            "name": name,
             "arguments": arguments,
             **rest,
         } if rest.keys() <= {"usage"}:
             return ToolCall(
-                call_id,
-                name,
+                _identifier(call_id, "call_id"),
+                _identifier(name, "name"),
                 _arguments(arguments),
                 usage=_decode_usage(rest.get("usage")),
             )
