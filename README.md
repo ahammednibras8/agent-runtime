@@ -8,11 +8,14 @@ The project’s defining engineering goal is **recovering from interrupted agent
 
 ## Status
 
-**Version 0.2.0.** Agent Runtime requires Python 3.13 or newer. It supports synchronous agent execution, conversation history, validated tool calls, and structured output validation with Pydantic. The public API is still provisional and may change between releases.
+**Version 0.3.0** requires Python 3.13 or newer. The public API is provisional. [Install the release wheel](#install-the-release-wheel) to try the SDK without cloning the repository.
 
-**In development for v0.3.** In this checkout, `AsyncAgent` can [await a text reply offline](#await-a-single-text-reply-offline), stream text [offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini), [limit concurrent runs](#limit-concurrent-runs), [run an async tool loop](#run-an-async-tool-loop-offline) and [set a deadline for an entire run](#set-a-deadline-for-an-entire-run). Both async adapters support text replies ([OpenAI Responses](#await-a-text-reply-from-openai), [Gemini Interactions](#await-a-text-reply-from-gemini)), sequential tool calls ([OpenAI](#run-an-async-tool-with-openai), [Gemini](#run-an-async-tool-with-gemini)) and [opt-in model retries](#retry-an-async-model-request). Both `Agent` and `AsyncAgent` report [token usage for each run](#read-token-usage-for-one-run) so you can [estimate its cost using your own rates](#estimate-the-cost-of-a-run). The v0.2.0 release wheel does not include token usage, cost estimates, these async APIs or the new [execution errors](#handle-execution-limits).
+- Use `Agent.run()` for synchronous execution or [await `AsyncAgent.run()`](#await-a-single-text-reply-offline) for a complete reply. Both support conversation history, validated tool calls and structured output validation with Pydantic.
+- [Run async tools](#run-an-async-tool-loop-offline) one at a time with [OpenAI Responses](#run-an-async-tool-with-openai) or [Gemini Interactions](#run-an-async-tool-with-gemini). You can [limit concurrent runs](#limit-concurrent-runs), [set a run deadline](#set-a-deadline-for-an-entire-run), [handle execution limits](#handle-execution-limits) and [opt in to model request retries](#retry-an-async-model-request).
+- [Stream text offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini). If a stream fails, treat any text already displayed as partial. The SDK never retries a stream.
+- Read [token usage](#read-token-usage-for-one-run) after a completed run and [estimate its cost](#estimate-the-cost-of-a-run) with your own rates.
 
-See the [changelog](CHANGELOG.md) for features and limitations.
+Interrupted runs cannot resume from a checkpoint. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
@@ -78,7 +81,7 @@ The first model call requests `multiply`. The runner validates the arguments, ap
 
 ## Roadmap
 
-The v0.1 foundation and v0.2 tool-capable agent milestones are implemented. Work on v0.3 is underway.
+The SDK implements the milestones through v0.3. Durable execution is planned for v0.4.
 
 | Milestone | Focus | Capabilities |
 | --- | --- | --- |
@@ -131,34 +134,41 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/). The comma
 
 ### Install the release wheel
 
-Once v0.2.0 is available on [GitHub Releases](https://github.com/ahammednibras8/agent-runtime/releases), download `agent_runtime-0.2.0-py3-none-any.whl` into an empty directory. From that directory, install the SDK in a fresh environment and check what Python loads.
+For v0.3.0, use these two assets from [GitHub Releases](https://github.com/ahammednibras8/agent-runtime/releases) in an empty directory outside the repository.
+
+- `agent_runtime-0.3.0-py3-none-any.whl` installs the SDK.
+- `agent_runtime-0.3.0.tar.gz` contains the [developer assistant](examples/developer_assistant/README.md) and the project files its tools read.
+
+Create a fresh environment and check which package Python imports. Installation may download Python and dependencies. To try Python 3.14 or 3.15, repeat these steps in a fresh directory with that version in the first command.
 
 ```bash
 uv venv --python 3.13 .venv
-uv pip install --python .venv/bin/python ./agent_runtime-0.2.0-py3-none-any.whl
-.venv/bin/python -I - <<'PY'
+uv pip install --python .venv/bin/python ./agent_runtime-0.3.0-py3-none-any.whl
+.venv/bin/python -I - <<'PYTHON'
 from importlib.metadata import version
 import agent_runtime
 
 print(version("agent-runtime"))
 print(agent_runtime.__file__)
-PY
+PYTHON
 ```
 
-Expect `0.2.0` and a path ending in `site-packages/agent_runtime/__init__.py`. Installation may download Python and dependencies.
+Expect `0.3.0` and a path inside `.venv` ending in `site-packages/agent_runtime/__init__.py`. The `-I` flag keeps the current directory and `PYTHONPATH` off Python's import path.
 
-To try the [developer assistant](examples/developer_assistant/README.md), download the matching source distribution, `agent_runtime-0.2.0.tar.gz`, into the same directory. It contains the example and the project files the tools read. Keep using the wheel's Python environment.
+Extract the source archive and run the example with the wheel's Python environment. Both commands work offline without API keys.
 
 ```bash
-tar -xzf agent_runtime-0.2.0.tar.gz
-.venv/bin/python -I agent_runtime-0.2.0/examples/developer_assistant/main.py
+tar -xzf agent_runtime-0.3.0.tar.gz
+.venv/bin/python -I agent_runtime-0.3.0/examples/developer_assistant/main.py
+.venv/bin/python -I agent_runtime-0.3.0/examples/developer_assistant/main.py --stream
 ```
 
-The assistant reads the Python requirement locally without an API key.
+The first run reads `requires-python` from the extracted `pyproject.toml`. The second streams a scripted answer in two pieces. They may appear together in your terminal.
 
 ```text
 >=3.13
 Model requests: 0
+Run tests with less output.
 ```
 
 ### Set up a development checkout
@@ -875,13 +885,19 @@ Tools can use positional-or-keyword and keyword-only parameters annotated with `
 
 ### Build distributions
 
-To build distributable artifacts:
+From the repository root, export the committed files at `HEAD` into a fresh directory. This keeps uncommitted changes and local files out of the source archive. Build the wheel from that archive so a missing build input surfaces before distribution.
 
 ```bash
-uv build
+work=$(mktemp -d) &&
+mkdir "$work/source" &&
+git archive --format=tar --output="$work/source.tar" HEAD &&
+tar -xf "$work/source.tar" -C "$work/source" &&
+uv build --sdist "$work/source" --out-dir "$work/dist" &&
+uv build --wheel "$work"/dist/*.tar.gz --out-dir "$work/dist" &&
+ls -l "$work/dist"
 ```
 
-This creates a wheel (`.whl`) and source distribution (`.tar.gz`) in `dist/`. Build output and virtual environments are ignored by Git; `uv.lock` is committed to keep the development dependency resolution consistent.
+Inspect both archives before sharing them. Check that the source archive includes the example, `pyproject.toml` and `README.md`, and that the wheel contains the SDK. The [installation check](#install-the-release-wheel) uses these two files together.
 
 ### Run with OpenAI
 
