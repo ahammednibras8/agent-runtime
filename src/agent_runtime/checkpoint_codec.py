@@ -1,7 +1,7 @@
 import math
 from typing import cast
 
-from agent_runtime.messages import Message, Role, ToolCall
+from agent_runtime.messages import Message, Role, ToolCall, ToolResult
 from agent_runtime.usage import TokenUsage
 
 
@@ -82,11 +82,15 @@ def _json_value(value: object) -> object:
     raise ValueError("Value cannot round-trip through JSON")
 
 
-def _arguments(value: object) -> dict[str, object]:
+def _checkpoint_value(value: object) -> object:
     try:
-        arguments = _json_value(value)
+        return _json_value(value)
     except RecursionError as exc:
-        raise ValueError("Circular or deeply nested arguments") from exc
+        raise ValueError("Circular or deeply nested checkpoint value") from exc
+
+
+def _arguments(value: object) -> dict[str, object]:
+    arguments = _checkpoint_value(value)
     if not isinstance(arguments, dict):
         raise ValueError("Tool arguments must be a JSON object")
     return cast(dict[str, object], arguments)
@@ -127,3 +131,28 @@ def decode_tool_call(data: dict[str, object]) -> ToolCall:
             )
         case _:
             raise ValueError("Invalid tool call record")
+
+
+def encode_tool_result(item: ToolResult) -> dict[str, object]:
+    if type(item) is not ToolResult:
+        raise ValueError("Only plain tool results are supported")
+    return {
+        "type": "tool_result",
+        "call_id": _identifier(item.call_id, "call_id"),
+        "result": _checkpoint_value(item.result),
+    }
+
+
+def decode_tool_result(data: dict[str, object]) -> ToolResult:
+    match data:
+        case {
+            "type": "tool_result",
+            "call_id": call_id,
+            "result": result,
+            **extra,
+        } if not extra:
+            return ToolResult(
+                _identifier(call_id, "call_id"), _checkpoint_value(result)
+            )
+        case _:
+            raise ValueError("Invalid tool result record")

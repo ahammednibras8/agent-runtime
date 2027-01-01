@@ -6,10 +6,12 @@ import pytest
 from agent_runtime.checkpoint_codec import (
     decode_message,
     decode_tool_call,
+    decode_tool_result,
     encode_message,
     encode_tool_call,
+    encode_tool_result,
 )
-from agent_runtime.messages import Message, Role, ToolCall
+from agent_runtime.messages import Message, Role, ToolCall, ToolResult
 from agent_runtime.usage import TokenUsage
 
 
@@ -79,3 +81,23 @@ def test_invalid_tool_identifiers(call_id: object, name: object, field: str) -> 
         encode_tool_call(call)
     with pytest.raises(ValueError, match=field):
         decode_tool_call(record)
+
+
+@pytest.mark.parametrize("value", ["paid", None, {"payments": [{"status": "paid"}]}])
+def test_tool_result_round_trip(value: object) -> None:
+    original = ToolResult("call_1", value)
+    saved = json.dumps(encode_tool_result(original), allow_nan=False)
+
+    assert decode_tool_result(json.loads(saved)) == original
+
+
+def test_tool_result_requires_result_field() -> None:
+    with pytest.raises(ValueError):
+        decode_tool_result({"type": "tool_result", "call_id": "call_1"})
+
+
+def test_tool_result_rejects_nested_tuple() -> None:
+    item = ToolResult("call_1", {"statuses": ("paid",)})
+
+    with pytest.raises(ValueError):
+        encode_tool_result(item)
