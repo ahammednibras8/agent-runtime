@@ -83,3 +83,58 @@ def test_reservation_preserves_pending_writes() -> None:
         assert conn.in_transaction
         assert conn.execute("SELECT id FROM orders").fetchall() == [(1,)]
         assert model.requests == []
+
+
+type Snapshot = tuple[int, tuple[ConversationItem, ...]] | None
+
+
+def test_failed_lookup_preserves_last_checkpoint(tmp_path: Path) -> None:
+    db = tmp_path / "payments.db"
+    history = (
+        Message(Role.USER, "Check A"),
+        ToolCall("old", "lookup_payment", {"payment_id": "A"}),
+        ToolResult("old", "paid"),
+        Message(Role.ASSISTANT, "A is paid."),
+    )
+    prompt = "Check B, C and D"
+    first = ToolCall("b", "lookup_payment", {"payment_id": "B"})
+    second = ToolCall("c", "lookup_payment", {"payment_id": "C"})
+    failed = ToolCall("d", "lookup_payment", {"payment_id": "D"})
+    step1 = history + (Message(Role.USER, prompt), first, ToolResult("b", "paid"))
+    step2 = step1 + (second, ToolResult("c", "pending"))
+    replies = iter((first, second, failed))
+    attempts: list[str] = []
+
+    def read_checkpoint() -> Snapshot:
+        with closing(sqlite3.connect(db)) as reader:
+            saved = load_checkpoint(reader, "r1")
+            if saved is None:
+                return None
+            step, state = saved
+            return step, decode_history(state)
+
+    observed: list[Snapshot] = []
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+            observed.append(read_checkpoint())
+            return next(replies)
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> str:
+        attempts.append(payment_id)
+        if payment_id == "D":
+            raise TimeoutError("lookup failed")
+        return {"B": "paid", "C": "pending"}[payment_id]
+
+    with closing(sqlite3.connect(db)) as writer:
+        initialize_db(writer)
+        config = CheckpointConfig(writer, "r1")
+        with pytest.raises(TimeoutError, match="lookup failed"):
+            agent.run(prompt, message_history=history, checkpoint=config)
+
+    assert observed == [None, (1, step1), (2, step2)]
+    assert attempts == ["B", "C", "D"]
+    assert read_checkpoint() == (2, step2)
