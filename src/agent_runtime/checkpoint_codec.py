@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from typing import cast
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._openai_replay import OpenAIToolCall, validate_reasoning
 from agent_runtime.usage import TokenUsage
 
 
@@ -103,35 +104,56 @@ def _identifier(value: object, field: str) -> str:
     return value
 
 
+def _reasoning_items(value: object) -> list[dict[str, object]]:
+    copied = _checkpoint_value(value)
+    if not isinstance(copied, list):
+        raise ValueError("Expected a list of reasoning items")
+
+    items = [_record(item) for item in cast(list[object], copied)]
+    validate_reasoning(items)
+    return items
+
+
 def encode_tool_call(call: ToolCall) -> dict[str, object]:
-    if type(call) is not ToolCall:
-        raise ValueError("Only plain tool calls are supported")
-    return {
-        "type": "tool_call",
+    data: dict[str, object] = {
         "call_id": _identifier(call.call_id, "call_id"),
         "name": _identifier(call.name, "name"),
         "arguments": _arguments(call.arguments),
         **_usage_fields(call.usage),
     }
 
+    if type(call) is OpenAIToolCall:
+        data["type"] = "openai_tool_call"
+        data["reasoning_items"] = _reasoning_items(list(call.reasoning_items))
+    elif type(call) is ToolCall:
+        data["type"] = "tool_call"
+    else:
+        raise ValueError("Unsupported tool call type")
+
+    return data
+
 
 def decode_tool_call(data: dict[str, object]) -> ToolCall:
-    match data:
-        case {
-            "type": "tool_call",
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-            **rest,
-        } if rest.keys() <= {"usage"}:
-            return ToolCall(
-                _identifier(call_id, "call_id"),
-                _identifier(name, "name"),
-                _arguments(arguments),
-                usage=_decode_usage(rest.get("usage")),
-            )
-        case _:
-            raise ValueError("Invalid tool call record")
+    fields = data.copy()
+    kind = fields.pop("type", None)
+    call_id = _identifier(fields.pop("call_id", None), "call_id")
+    name = _identifier(fields.pop("name", None), "name")
+    arguments = _arguments(fields.pop("arguments", None))
+    usage = _decode_usage(fields.pop("usage", None))
+
+    if kind == "tool_call" and not fields:
+        return ToolCall(call_id, name, arguments, usage=usage)
+
+    if kind == "openai_tool_call" and fields.keys() == {"reasoning_items"}:
+        return OpenAIToolCall(
+            call_id,
+            name,
+            arguments,
+            reasoning_items=tuple(_reasoning_items(fields["reasoning_items"])),
+            usage=usage,
+        )
+
+    raise ValueError("Invalid tool call record")
 
 
 def encode_tool_result(item: ToolResult) -> dict[str, object]:
@@ -192,7 +214,7 @@ def _decode_item(value: object) -> ConversationItem:
     match record.get("type"):
         case "message":
             return decode_message(record)
-        case "tool_call":
+        case "tool_call" | "openai_tool_call":
             return decode_tool_call(record)
         case "tool_result":
             return decode_tool_result(record)

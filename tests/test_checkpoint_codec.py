@@ -14,6 +14,7 @@ from agent_runtime.checkpoint_codec import (
     encode_tool_result,
 )
 from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._openai_replay import OpenAIToolCall
 from agent_runtime.usage import TokenUsage
 
 
@@ -133,3 +134,35 @@ def test_history_rejects_unsupported_version(version: object) -> None:
 def test_history_rejects_malformed_messages(messages: object) -> None:
     with pytest.raises(ValueError):
         decode_history({"version": 1, "messages": messages})
+
+
+def test_openai_call_preserves_replay_order() -> None:
+    items: tuple[dict[str, object], ...] = (
+        {"type": "reasoning", "encrypted_content": "opaque-a", "summary": []},
+        {"type": "reasoning", "encrypted_content": "opaque-b", "id": "rs_2"},
+    )
+    call = OpenAIToolCall(
+        "call_1",
+        "lookup_payment",
+        {"id": "pay_42"},
+        reasoning_items=items,
+        usage=TokenUsage(150, None, 155),
+    )
+    history = (call, ToolResult("call_1", "paid"))
+
+    saved = json.dumps(encode_history(history), allow_nan=False)
+    restored = decode_history(json.loads(saved))
+
+    assert restored == history
+    assert isinstance(restored[0], OpenAIToolCall)
+    assert restored[0].reasoning_items == items
+    assert restored[0].usage == call.usage
+
+
+@pytest.mark.parametrize("items", [[], [{"type": "reasoning"}]])
+def test_openai_call_rejects_incomplete_replay(items: object) -> None:
+    record = encode_tool_call(ToolCall("call_1", "lookup_payment", {}))
+    record.update(type="openai_tool_call", reasoning_items=items)
+
+    with pytest.raises(ValueError, match="reasoning"):
+        decode_tool_call(record)
