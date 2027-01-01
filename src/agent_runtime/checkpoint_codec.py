@@ -1,7 +1,8 @@
 import math
+from collections.abc import Sequence
 from typing import cast
 
-from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.usage import TokenUsage
 
 
@@ -156,3 +157,59 @@ def decode_tool_result(data: dict[str, object]) -> ToolResult:
             )
         case _:
             raise ValueError("Invalid tool result record")
+
+
+_HISTORY_VERSION = 1
+
+
+def _encode_item(item: ConversationItem) -> dict[str, object]:
+    match item:
+        case Message():
+            return encode_message(item)
+        case ToolCall():
+            return encode_tool_call(item)
+        case ToolResult():
+            return encode_tool_result(item)
+        case _:
+            raise ValueError("Unknown conversation item")
+
+
+def encode_history(history: Sequence[ConversationItem]) -> dict[str, object]:
+    return {
+        "version": _HISTORY_VERSION,
+        "messages": [_encode_item(item) for item in history],
+    }
+
+
+def _record(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError("Expected a checkpoint object")
+    return cast(dict[str, object], value)
+
+
+def _decode_item(value: object) -> ConversationItem:
+    record = _record(value)
+    match record.get("type"):
+        case "message":
+            return decode_message(record)
+        case "tool_call":
+            return decode_tool_call(record)
+        case "tool_result":
+            return decode_tool_result(record)
+        case _:
+            raise ValueError("Unknown conversation item type")
+
+
+def decode_history(state: object) -> tuple[ConversationItem, ...]:
+    record = _record(state)
+    if record.keys() != {"version", "messages"}:
+        raise ValueError("Invalid history fields")
+
+    version = record["version"]
+    if type(version) is not int or version != _HISTORY_VERSION:
+        raise ValueError("Unsupported history version")
+
+    messages = record["messages"]
+    if not isinstance(messages, list):
+        raise ValueError("Expected a list of messages")
+    return tuple(_decode_item(item) for item in cast(list[object], messages))

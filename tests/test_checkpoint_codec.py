@@ -4,9 +4,11 @@ from typing import cast
 import pytest
 
 from agent_runtime.checkpoint_codec import (
+    decode_history,
     decode_message,
     decode_tool_call,
     decode_tool_result,
+    encode_history,
     encode_message,
     encode_tool_call,
     encode_tool_result,
@@ -101,3 +103,33 @@ def test_tool_result_rejects_nested_tuple() -> None:
 
     with pytest.raises(ValueError):
         encode_tool_result(item)
+
+
+def test_history_round_trip() -> None:
+    usage = TokenUsage(150, None, 155)
+    history = (
+        Message(Role.USER, "Has the payment cleared?"),
+        ToolCall("call_1", "lookup_payment", {"id": "pay_42"}, usage=usage),
+        ToolResult("call_1", "paid"),
+        Message(Role.ASSISTANT, "Yes, it cleared."),
+    )
+
+    state = encode_history(history)
+    assert state["version"] == 1
+    restored = decode_history(json.loads(json.dumps(state, allow_nan=False)))
+
+    assert restored == history
+    assert isinstance(restored[1], ToolCall)
+    assert restored[1].usage == usage
+
+
+@pytest.mark.parametrize("version", [2, True, 1.0, "1"])
+def test_history_rejects_unsupported_version(version: object) -> None:
+    with pytest.raises(ValueError, match="version"):
+        decode_history({"version": version, "messages": []})
+
+
+@pytest.mark.parametrize("messages", ["paid", [None], [{"type": "unknown"}]])
+def test_history_rejects_malformed_messages(messages: object) -> None:
+    with pytest.raises(ValueError):
+        decode_history({"version": 1, "messages": messages})
