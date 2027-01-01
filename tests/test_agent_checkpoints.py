@@ -138,3 +138,58 @@ def test_failed_lookup_preserves_last_checkpoint(tmp_path: Path) -> None:
     assert observed == [None, (1, step1), (2, step2)]
     assert attempts == ["B", "C", "D"]
     assert read_checkpoint() == (2, step2)
+
+
+@pytest.mark.parametrize(
+    ("second_result", "error", "match"),
+    [
+        pytest.param(object(), ValueError, "round-trip through JSON", id="encode"),
+        pytest.param("pending", sqlite3.IntegrityError, "write blocked", id="save"),
+    ],
+)
+def test_checkpoint_failure_stops_run(
+    tmp_path: Path, second_result: object, error: type[Exception], match: str
+) -> None:
+    db = tmp_path / "payments.db"
+    prompt = "Check A and B"
+    first = ToolCall("a", "lookup_payment", {"payment_id": "A"})
+    second = ToolCall("b", "lookup_payment", {"payment_id": "B"})
+    replies = iter((first, second))
+    events: list[str] = []
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+            events.append("model")
+            return next(replies)
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> object:
+        events.append(payment_id)
+        return "paid" if payment_id == "A" else second_result
+
+    with closing(sqlite3.connect(db)) as writer:
+        initialize_db(writer)
+        writer.execute("""
+            CREATE TEMP TRIGGER block_step_two
+            AFTER UPDATE ON checkpoints WHEN NEW.step = 2
+            BEGIN
+                SELECT RAISE(ABORT, 'write blocked');
+            END
+        """)
+        config = CheckpointConfig(writer, "r1")
+        with pytest.raises(error, match=match):
+            agent.run(prompt, checkpoint=config)
+
+    assert events == ["model", "A", "model", "B"]
+    with closing(sqlite3.connect(db)) as reader:
+        saved = load_checkpoint(reader, "r1")
+        assert saved is not None
+        step, state = saved
+        assert step == 1
+        assert decode_history(state) == (
+            Message(Role.USER, prompt),
+            first,
+            ToolResult("a", "paid"),
+        )
