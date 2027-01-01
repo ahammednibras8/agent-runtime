@@ -1,31 +1,24 @@
 import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import cast
 
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._gemini_replay import (
+    GeminiMessage,
+    GeminiToolCall,
+    parse_completed,
+    require_array,
+    require_object,
+    validate_thought,
+)
 from agent_runtime.providers._gemini_stream import read_stream_text
 from agent_runtime.providers._json import decode_json
 from agent_runtime.providers._retry import retry_model_request, validate_max_retries
 from agent_runtime.providers._usage import read_usage
-
-
-@dataclass(frozen=True)
-class _GeminiToolCall(ToolCall):
-    thought_steps: tuple[dict[str, object], ...] = field(repr=False)
-
-
-@dataclass(frozen=True)
-class _GeminiMessage(Message):
-    steps: tuple[dict[str, object], ...] = field(repr=False, compare=False)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Message):
-            return NotImplemented
-        return self.role == other.role and self.content == other.content
 
 
 class GeminiModel:
@@ -154,7 +147,7 @@ def _build_payload(
             if not isinstance(result, ToolResult) or result.call_id != message.call_id:
                 raise ValueError("Expected a matching tool result")
 
-            if isinstance(message, _GeminiToolCall):
+            if isinstance(message, GeminiToolCall):
                 steps.extend(message.thought_steps)
             steps.append(
                 {
@@ -178,7 +171,7 @@ def _build_payload(
             )
             continue
 
-        if isinstance(message, _GeminiMessage):
+        if isinstance(message, GeminiMessage):
             steps.extend(message.steps)
             continue
 
@@ -229,18 +222,6 @@ def _read_response(
     return reply
 
 
-def _require_object(value: object, field: str) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise ValueError(f"{field} must be an object")
-    return cast(dict[str, object], value)
-
-
-def _require_array(value: object, field: str) -> list[object]:
-    if not isinstance(value, list):
-        raise ValueError(f"{field} must be an array")
-    return cast(list[object], value)
-
-
 def _parse_function_call(step: dict[str, object]) -> ToolCall:
     if step.get("type") != "function_call":
         raise ValueError("Expected a Gemini function call")
@@ -253,12 +234,12 @@ def _parse_function_call(step: dict[str, object]) -> ToolCall:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Expected a non-empty function name")
 
-    arguments = _require_object(step.get("arguments"), "Function arguments")
+    arguments = require_object(step.get("arguments"), "Function arguments")
     return ToolCall(call_id=call_id, name=name, arguments=arguments)
 
 
 def _parse_response(payload: object) -> Message | ToolCall:
-    body = _require_object(payload, "Gemini response")
+    body = require_object(payload, "Gemini response")
     reply = _parse_steps(body)
     raw_usage = body.get("usage")
     if not isinstance(raw_usage, dict):
@@ -275,19 +256,16 @@ def _parse_response(payload: object) -> Message | ToolCall:
 
 def _parse_steps(body: dict[str, object]) -> Message | ToolCall:
     if body.get("status") == "completed":
-        return _parse_completed(body)
+        return parse_completed(body.get("steps"))
 
     if body.get("status") == "requires_action":
-        steps = _require_array(body.get("steps"), "Gemini steps")
+        steps = require_array(body.get("steps"), "Gemini steps")
         thoughts: list[dict[str, object]] = []
 
         for index, raw_step in enumerate(steps):
-            step = _require_object(raw_step, "Gemini step")
+            step = require_object(raw_step, "Gemini step")
             if step.get("type") == "thought":
-                if "signature" in step:
-                    signature = step["signature"]
-                    if not isinstance(signature, str) or not signature.strip():
-                        raise ValueError("Invalid Gemini thought signature")
+                validate_thought(step)
                 thoughts.append(step)
                 continue
 
@@ -298,7 +276,7 @@ def _parse_steps(body: dict[str, object]) -> Message | ToolCall:
             if not thoughts:
                 return call
 
-            return _GeminiToolCall(
+            return GeminiToolCall(
                 call_id=call.call_id,
                 name=call.name,
                 arguments=call.arguments,
@@ -306,40 +284,3 @@ def _parse_steps(body: dict[str, object]) -> Message | ToolCall:
             )
 
     raise ValueError("Expected a completed Gemini interaction or one function call")
-
-
-def _parse_completed(body: dict[str, object]) -> Message:
-    steps: list[dict[str, object]] = []
-    chunks: list[str] = []
-
-    for raw_step in _require_array(body.get("steps"), "Gemini steps"):
-        step = _require_object(raw_step, "Gemini step")
-        steps.append(step)
-        step_type = step.get("type")
-
-        if step_type == "thought":
-            continue
-        if step_type != "model_output":
-            raise ValueError("Unsupported Gemini step")
-
-        for raw_part in _require_array(
-            step.get("content"), "Gemini model output content"
-        ):
-            part = _require_object(raw_part, "Gemini content part")
-
-            if part.get("type") != "text":
-                raise ValueError("Unsupported Gemini content part")
-
-            text = part.get("text")
-            if not isinstance(text, str):
-                raise ValueError("Gemini text field must be a string")
-
-            chunks.append(text)
-
-    if not chunks:
-        raise ValueError("Gemini response has no answer text")
-
-    content = "".join(chunks)
-    if any(step.get("type") == "thought" for step in steps):
-        return _GeminiMessage(Role.ASSISTANT, content, tuple(steps))
-    return Message(Role.ASSISTANT, content)

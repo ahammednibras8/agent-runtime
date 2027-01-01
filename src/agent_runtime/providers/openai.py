@@ -1,23 +1,17 @@
 import json
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import cast
 
 import httpx
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.providers._json import decode_json
+from agent_runtime.providers._openai_replay import OpenAIToolCall, validate_reasoning
 from agent_runtime.providers._openai_stream import read_stream_text
 from agent_runtime.providers._retry import retry_model_request, validate_max_retries
 from agent_runtime.providers._usage import read_usage
-
-
-@dataclass(frozen=True)
-class _OpenAIToolCall(ToolCall):
-    """Keep reasoning items with the call that needs them for replay."""
-
-    reasoning_items: tuple[dict[str, object], ...] = field(repr=False)
 
 
 class OpenAIModel:
@@ -137,7 +131,7 @@ def _build_payload(
         if not isinstance(result, ToolResult) or result.call_id != item.call_id:
             raise ValueError("Expected a matching tool result")
 
-        if isinstance(item, _OpenAIToolCall):
+        if isinstance(item, OpenAIToolCall):
             inputs.extend(item.reasoning_items)
 
         inputs.append(
@@ -273,14 +267,9 @@ def _parse_output(body: dict[str, object]) -> Message | ToolCall:
             if not reasoning:
                 return call
 
-            for entry in reasoning:
-                encrypted = entry.get("encrypted_content")
-                if not isinstance(encrypted, str) or not encrypted.strip():
-                    raise ValueError("Missing encrypted reasoning content")
-                if entry.get("status", "completed") != "completed":
-                    raise ValueError("Expected a completed reasoning item")
+            validate_reasoning(reasoning)
 
-            return _OpenAIToolCall(
+            return OpenAIToolCall(
                 call_id=call.call_id,
                 name=call.name,
                 arguments=call.arguments,
