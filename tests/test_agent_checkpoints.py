@@ -13,6 +13,7 @@ from agent_runtime.checkpoints import (
     load_checkpoint,
 )
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.models import MockModel
 
 
 def test_payment_committed_before_follow_up(tmp_path: Path) -> None:
@@ -48,3 +49,37 @@ def test_payment_committed_before_follow_up(tmp_path: Path) -> None:
         config = CheckpointConfig(writer, "run-1")
         with pytest.raises(RuntimeError, match="follow-up failed"):
             agent.run(prompt, checkpoint=config)
+
+
+def test_run_id_reserved_before_first_request(tmp_path: Path) -> None:
+    db = tmp_path / "runs.db"
+    other = MockModel("unexpected")
+
+    class FirstModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message:
+            with closing(sqlite3.connect(db, timeout=0)) as second:
+                with pytest.raises(ValueError, match="run_id already used"):
+                    Agent(other).run("Again", checkpoint=CheckpointConfig(second, "r1"))
+            return Message(Role.ASSISTANT, "Done")
+
+    with closing(sqlite3.connect(db)) as first:
+        initialize_db(first)
+        Agent(FirstModel()).run("Hello", checkpoint=CheckpointConfig(first, "r1"))
+        assert load_checkpoint(first, "r1") is None
+
+    assert other.requests == []
+
+
+def test_reservation_preserves_pending_writes() -> None:
+    model = MockModel("unexpected")
+    with closing(sqlite3.connect(":memory:")) as conn:
+        initialize_db(conn)
+        conn.execute("CREATE TABLE orders (id INTEGER)")
+        conn.execute("INSERT INTO orders VALUES (1)")
+
+        with pytest.raises(ValueError, match="connection must be idle"):
+            Agent(model).run("Hello", checkpoint=CheckpointConfig(conn, "r1"))
+
+        assert conn.in_transaction
+        assert conn.execute("SELECT id FROM orders").fetchall() == [(1,)]
+        assert model.requests == []

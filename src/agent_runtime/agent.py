@@ -10,7 +10,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from agent_runtime.checkpoint_codec import encode_history
 from agent_runtime.checkpoints import (
     CheckpointConfig,
-    load_checkpoint,
+    reserve_run_id,
     save_checkpoint,
 )
 from agent_runtime.errors import RunTimeoutError, ToolCallLimitError
@@ -196,10 +196,7 @@ class Agent(_ToolRegistry):
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
 
         if checkpoint is not None:
-            if not checkpoint.run_id.strip():
-                raise ValueError("run_id must be non-empty")
-            if load_checkpoint(checkpoint.conn, checkpoint.run_id) is not None:
-                raise ValueError("run_id already has a checkpoint")
+            reserve_run_id(checkpoint.conn, checkpoint.run_id)
 
         first_reply = len(inputs)
         tool_calls = 0
