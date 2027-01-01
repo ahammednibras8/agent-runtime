@@ -193,3 +193,31 @@ def test_checkpoint_failure_stops_run(
             first,
             ToolResult("a", "paid"),
         )
+
+
+def test_run_without_checkpoint_preserves_non_json_result() -> None:
+    prompt = "Check payment A"
+    user = Message(Role.USER, prompt)
+    call = ToolCall("a", "lookup_payment", {"payment_id": "A"})
+    receipt = object()
+    expected = (user, call, ToolResult("a", receipt))
+    answer = Message(Role.ASSISTANT, "Receipt found.")
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+            if tuple(messages) == (user,):
+                return call
+            assert tuple(messages) == expected
+            return answer
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> object:
+        assert payment_id == "A"
+        return receipt
+
+    result = agent.run(prompt)
+
+    assert result.output == "Receipt found."
+    assert result.messages == expected + (answer,)
