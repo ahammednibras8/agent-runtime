@@ -1,5 +1,12 @@
 import json
 import sqlite3
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CheckpointConfig:
+    conn: sqlite3.Connection
+    run_id: str
 
 
 def initialize_db(conn: sqlite3.Connection) -> None:
