@@ -14,6 +14,7 @@ from agent_runtime.checkpoint_codec import (
     encode_tool_result,
 )
 from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._gemini_replay import GeminiMessage, GeminiToolCall
 from agent_runtime.providers._openai_replay import OpenAIToolCall
 from agent_runtime.usage import TokenUsage
 
@@ -166,3 +167,50 @@ def test_openai_call_rejects_incomplete_replay(items: object) -> None:
 
     with pytest.raises(ValueError, match="reasoning"):
         decode_tool_call(record)
+
+
+def test_gemini_replay_round_trip() -> None:
+    call = GeminiToolCall(
+        "call_1",
+        "lookup_payment",
+        {},
+        thought_steps=({"type": "thought", "signature": "tool-sig"},),
+        usage=TokenUsage(10, 2, 12),
+    )
+    answer = GeminiMessage(
+        Role.ASSISTANT,
+        "Paid.",
+        steps=(
+            {"type": "model_output", "content": [{"type": "text", "text": "Paid"}]},
+            {"type": "thought", "signature": "answer-sig"},
+            {"type": "model_output", "content": [{"type": "text", "text": "."}]},
+        ),
+        usage=TokenUsage(20, 3, 23),
+    )
+    history = (call, ToolResult("call_1", "paid"), answer)
+    saved = json.dumps(encode_history(history), allow_nan=False)
+    restored = decode_history(json.loads(saved))
+
+    assert restored == history
+    assert isinstance(restored[0], GeminiToolCall)
+    assert restored[0].thought_steps == call.thought_steps
+    assert restored[0].usage == call.usage
+    assert isinstance(restored[2], GeminiMessage)
+    assert restored[2].steps == answer.steps
+    assert restored[2].usage == answer.usage
+
+
+def test_gemini_answer_rejects_blank_signature() -> None:
+    with pytest.raises(ValueError, match="signature"):
+        decode_message(
+            {
+                "type": "gemini_message",
+                "steps": [
+                    {"type": "thought", "signature": " "},
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "Paid"}],
+                    },
+                ],
+            }
+        )

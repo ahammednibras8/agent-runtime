@@ -1,8 +1,15 @@
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import cast
 
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
+from agent_runtime.providers._gemini_replay import (
+    GeminiMessage,
+    GeminiToolCall,
+    parse_completed,
+    validate_thought,
+)
 from agent_runtime.providers._openai_replay import OpenAIToolCall, validate_reasoning
 from agent_runtime.usage import TokenUsage
 
@@ -42,7 +49,41 @@ def _usage_fields(usage: TokenUsage | None) -> dict[str, object]:
     }
 
 
+def _gemini_thoughts(value: object) -> list[dict[str, object]]:
+    copied = _checkpoint_value(value)
+    if not isinstance(copied, list) or not copied:
+        raise ValueError("Expected Gemini thought steps")
+
+    steps = [_record(item) for item in cast(list[object], copied)]
+
+    for step in steps:
+        validate_thought(step)
+
+    return steps
+
+
+def _gemini_answer(value: object) -> GeminiMessage:
+    answer = parse_completed(_checkpoint_value(value))
+
+    if not isinstance(answer, GeminiMessage):
+        raise ValueError("Expected a Gemini answer with thought steps")
+
+    return answer
+
+
 def encode_message(message: Message) -> dict[str, object]:
+    if type(message) is GeminiMessage:
+        answer = _gemini_answer(list(message.steps))
+
+        if answer.role is not message.role or answer.content != message.content:
+            raise ValueError("Gemini steps disagree with message")
+
+        return {
+            "type": "gemini_message",
+            "steps": list(answer.steps),
+            **_usage_fields(message.usage),
+        }
+
     if type(message) is not Message:
         raise ValueError("Only plain messages are supported")
 
@@ -56,6 +97,12 @@ def encode_message(message: Message) -> dict[str, object]:
 
 def decode_message(data: dict[str, object]) -> Message:
     match data:
+        case {"type": "gemini_message", "steps": steps, **rest} if rest.keys() <= {
+            "usage"
+        }:
+            return replace(
+                _gemini_answer(steps), usage=_decode_usage(rest.get("usage"))
+            )
         case {
             "type": "message",
             "role": str(role),
@@ -125,6 +172,9 @@ def encode_tool_call(call: ToolCall) -> dict[str, object]:
     if type(call) is OpenAIToolCall:
         data["type"] = "openai_tool_call"
         data["reasoning_items"] = _reasoning_items(list(call.reasoning_items))
+    elif type(call) is GeminiToolCall:
+        data["type"] = "gemini_tool_call"
+        data["thought_steps"] = _gemini_thoughts(list(call.thought_steps))
     elif type(call) is ToolCall:
         data["type"] = "tool_call"
     else:
@@ -150,6 +200,15 @@ def decode_tool_call(data: dict[str, object]) -> ToolCall:
             name,
             arguments,
             reasoning_items=tuple(_reasoning_items(fields["reasoning_items"])),
+            usage=usage,
+        )
+
+    if kind == "gemini_tool_call" and fields.keys() == {"thought_steps"}:
+        return GeminiToolCall(
+            call_id,
+            name,
+            arguments,
+            thought_steps=tuple(_gemini_thoughts(fields["thought_steps"])),
             usage=usage,
         )
 
@@ -212,9 +271,9 @@ def _record(value: object) -> dict[str, object]:
 def _decode_item(value: object) -> ConversationItem:
     record = _record(value)
     match record.get("type"):
-        case "message":
+        case "message" | "gemini_message":
             return decode_message(record)
-        case "tool_call" | "openai_tool_call":
+        case "tool_call" | "openai_tool_call" | "gemini_tool_call":
             return decode_tool_call(record)
         case "tool_result":
             return decode_tool_result(record)
