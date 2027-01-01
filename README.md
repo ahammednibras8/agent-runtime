@@ -15,7 +15,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 - [Stream text offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini). If a stream fails, treat any text already displayed as partial. The SDK never retries a stream.
 - Read [token usage](#read-token-usage-for-one-run) after a completed run and [estimate its cost](#estimate-the-cost-of-a-run) with your own rates.
 
-From a source checkout, you can [save and restore conversation history with SQLite](#verify-sqlite-checkpoints-offline) ahead of v0.4. Agents cannot yet save or resume runs automatically. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
+From a source checkout, you can opt in to [automatic SQLite checkpoints for completed tool calls](#verify-sqlite-checkpoints-offline) in synchronous `Agent.run()` ahead of v0.4. Automatic resume and async checkpointing are still planned. See the [changelog](CHANGELOG.md) for details.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
@@ -1000,40 +1000,53 @@ uv run --offline --locked pytest -W error -q tests/test_gemini.py
 
 ### Verify SQLite checkpoints offline
 
-After a restart, the value `paid` alone cannot tell you which payment the agent checked. Save the tool call alongside its result so you can match them by `call_id`.
+A payment lookup returns `paid`, then the process crashes during the next model request. With checkpointing enabled, `Agent.run()` has already committed the full conversation through the tool result. The saved call identifies the payment, and its `call_id` links it to the result.
 
-Run this from the repository root after `uv sync --locked`. The first Python process saves the lookup request at step 1, adds a sample result at step 2 and exits. The second process reopens the temporary database and checks the restored conversation. Neither process calls a model or runs a tool.
+Run this from the repository root after `uv sync --locked`. The first Python process uses a local model and deliberately exits with code 17 during the follow-up request. The second process reopens SQLite and verifies the recovered history. Both processes run offline.
 
 ```bash
 (
 set -e
 db=$(mktemp)
 trap 'rm -f "$db"' EXIT
+exit_code=0
 
-uv run --offline --locked python - "$db" <<'PY'
+uv run --offline --locked python - "$db" <<'PY' || exit_code=$?
+import os
 import sqlite3
 import sys
-from contextlib import closing
 
-from agent_runtime.checkpoint_codec import encode_history
-from agent_runtime.checkpoints import initialize_db, save_checkpoint
-from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime import Agent
+from agent_runtime.checkpoints import CheckpointConfig, initialize_db
+from agent_runtime.messages import ToolCall, ToolResult
 from agent_runtime.usage import TokenUsage
 
-prompt = Message(Role.USER, "Was pay_42 paid?")
-call = ToolCall(
-    "call_1",
-    "lookup_payment",
-    {"payment_id": "pay_42"},
-    usage=TokenUsage(150, None, 155),
-)
-tool_result = ToolResult(call.call_id, "paid")
 
-with closing(sqlite3.connect(sys.argv[1])) as conn:
-    initialize_db(conn)
-    save_checkpoint(conn, "demo", 1, encode_history((prompt, call)))
-    save_checkpoint(conn, "demo", 2, encode_history((prompt, call, tool_result)))
+class PaymentModel:
+    def generate(self, messages):
+        if isinstance(messages[-1], ToolResult):
+            os._exit(17)  # Simulate a crash during the follow-up request.
+        return ToolCall(
+            "call_1",
+            "lookup_payment",
+            {"payment_id": "pay_42"},
+            usage=TokenUsage(150, None, 155),
+        )
+
+
+agent = Agent(PaymentModel())
+
+
+@agent.tool
+def lookup_payment(payment_id: str) -> str:
+    return {"pay_42": "paid"}[payment_id]
+
+
+conn = sqlite3.connect(sys.argv[1])
+initialize_db(conn)
+agent.run("Was pay_42 paid?", checkpoint=CheckpointConfig(conn, "demo"))
 PY
+test "$exit_code" -eq 17
 
 uv run --offline --locked python - "$db" <<'PY'
 import sqlite3
@@ -1050,7 +1063,7 @@ with closing(sqlite3.connect(sys.argv[1])) as conn:
 
 assert checkpoint is not None
 step, state = checkpoint
-assert step == 2
+assert step == 1
 assert state["version"] == 1
 prompt, call, tool_result = decode_history(state)
 assert isinstance(prompt, Message) and prompt.role is Role.USER
@@ -1065,12 +1078,18 @@ PY
 )
 ```
 
-Expect `Recovered step 2 — call_1 returned paid`. The two numbers in the assertions serve different purposes.
+Expect `Recovered step 1 — call_1 returned paid`.
 
-- **Step 2** is the latest save for run `demo`. SQLite keeps one checkpoint per run. Only a higher step number replaces it. Loading an unknown run returns `None`.
+- **Step 1** represents the first completed tool call in this run. SQLite keeps the latest checkpoint for each run. Only a higher step number replaces it. Loading an unknown run returns `None`.
 - **Version 1** identifies the conversation format. `encode_history()` produces a dictionary that the store writes as JSON. `decode_history()` uses the version to validate the format and rebuild the typed objects in order.
 
-For a completed run, save `encode_history(result.messages)`, where `result` is the `RunResult` from your agent. The [offline replay tests](tests/test_checkpoint_replay.py) compare the next OpenAI and Gemini requests before and after restoration, including encrypted reasoning and thought signatures. Loading history does not automatically resume a run.
+Use a fresh run ID and a dedicated, idle SQLite connection. Call `initialize_db(conn)` before the first run to create any missing tables. The runtime reserves the ID before the first model request. Once reserved, the ID stays in use even if the run fails.
+
+If a tool fails, the previous checkpoint stays intact. If encoding or saving fails, the error propagates before the next model request. The runtime never automatically retries a tool.
+
+**Crash window.** A process can crash after a tool changes an external system but before SQLite commits the result. For example, restarting a run could issue a second refund. If the service supports idempotency keys, reuse the same key for the same refund across runs.
+
+The [offline replay tests](tests/test_checkpoint_replay.py) compare the next OpenAI and Gemini requests before and after restoration, including encrypted reasoning and thought signatures. Loading history does not automatically resume a run.
 
 ## Development checks
 
