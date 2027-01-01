@@ -15,7 +15,7 @@ The project’s defining engineering goal is **recovering from interrupted agent
 - [Stream text offline](#stream-text-offline), [from OpenAI](#stream-text-from-openai) or [from Gemini](#stream-text-from-gemini). If a stream fails, treat any text already displayed as partial. The SDK never retries a stream.
 - Read [token usage](#read-token-usage-for-one-run) after a completed run and [estimate its cost](#estimate-the-cost-of-a-run) with your own rates.
 
-You can try [SQLite checkpoint storage](#verify-sqlite-checkpoints-offline) from a source checkout ahead of v0.4. Agents cannot yet save or resume runs automatically. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
+From a source checkout, you can [save and restore conversation history with SQLite](#verify-sqlite-checkpoints-offline) ahead of v0.4. Agents cannot yet save or resume runs automatically. Restarting a run can repeat tool side effects. See the [changelog](CHANGELOG.md) for details.
 
 The package provides `Role` and `Message` in `agent_runtime.messages`. A message holds a system, user, or assistant role and preserves its text exactly, including empty strings and whitespace. Its fields cannot be reassigned after creation. Pyright checks the field types statically.
 
@@ -1000,7 +1000,9 @@ uv run --offline --locked pytest -W error -q tests/test_gemini.py
 
 ### Verify SQLite checkpoints offline
 
-Run this from the repository root after `uv sync --locked`. The first Python process saves two steps and exits. The second reads the same temporary SQLite file and checks both the step number and the saved state.
+After a restart, the value `paid` alone cannot tell you which payment the agent checked. Save the tool call alongside its result so you can match them by `call_id`.
+
+Run this from the repository root after `uv sync --locked`. The first Python process saves the lookup request at step 1, adds a sample result at step 2 and exits. The second process reopens the temporary database and checks the restored conversation. Neither process calls a model or runs a tool.
 
 ```bash
 (
@@ -1013,12 +1015,24 @@ import sqlite3
 import sys
 from contextlib import closing
 
+from agent_runtime.checkpoint_codec import encode_history
 from agent_runtime.checkpoints import initialize_db, save_checkpoint
+from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime.usage import TokenUsage
+
+prompt = Message(Role.USER, "Was pay_42 paid?")
+call = ToolCall(
+    "call_1",
+    "lookup_payment",
+    {"payment_id": "pay_42"},
+    usage=TokenUsage(150, None, 155),
+)
+tool_result = ToolResult(call.call_id, "paid")
 
 with closing(sqlite3.connect(sys.argv[1])) as conn:
     initialize_db(conn)
-    save_checkpoint(conn, "demo", 1, {"status": "started"})
-    save_checkpoint(conn, "demo", 2, {"status": "ready"})
+    save_checkpoint(conn, "demo", 1, encode_history((prompt, call)))
+    save_checkpoint(conn, "demo", 2, encode_history((prompt, call, tool_result)))
 PY
 
 uv run --offline --locked python - "$db" <<'PY'
@@ -1026,17 +1040,37 @@ import sqlite3
 import sys
 from contextlib import closing
 
+from agent_runtime.checkpoint_codec import decode_history
 from agent_runtime.checkpoints import load_checkpoint
+from agent_runtime.messages import Message, Role, ToolCall, ToolResult
+from agent_runtime.usage import TokenUsage
 
 with closing(sqlite3.connect(sys.argv[1])) as conn:
     checkpoint = load_checkpoint(conn, "demo")
-    assert checkpoint == (2, {"status": "ready"}), checkpoint
-print("Recovered step 2")
+
+assert checkpoint is not None
+step, state = checkpoint
+assert step == 2
+assert state["version"] == 1
+prompt, call, tool_result = decode_history(state)
+assert isinstance(prompt, Message) and prompt.role is Role.USER
+assert prompt.content == "Was pay_42 paid?"
+assert isinstance(call, ToolCall) and call.name == "lookup_payment"
+assert call.arguments == {"payment_id": "pay_42"}
+assert call.usage == TokenUsage(150, None, 155)
+assert isinstance(tool_result, ToolResult) and tool_result.result == "paid"
+assert call.call_id == tool_result.call_id == "call_1"
+print(f"Recovered step {step} — {call.call_id} returned {tool_result.result}")
 PY
 )
 ```
 
-Expect `Recovered step 2`. Each run keeps one checkpoint. Only a higher step number replaces it. Loading an unknown run returns `None`.
+Expect `Recovered step 2 — call_1 returned paid`. The two numbers in the assertions serve different purposes.
+
+- **Step 2** is the latest save for run `demo`. SQLite keeps one checkpoint per run. Only a higher step number replaces it. Loading an unknown run returns `None`.
+- **Version 1** identifies the conversation format. `encode_history()` produces a dictionary that the store writes as JSON. `decode_history()` uses the version to validate the format and rebuild the typed objects in order.
+
+For a completed run, save `encode_history(result.messages)`, where `result` is the `RunResult` from your agent. The [offline replay tests](tests/test_checkpoint_replay.py) compare the next OpenAI and Gemini requests before and after restoration, including encrypted reasoning and thought signatures. Loading history does not automatically resume a run.
 
 ## Development checks
 
