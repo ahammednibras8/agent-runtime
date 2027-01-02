@@ -1,41 +1,43 @@
 # Changelog
 
+[Release downloads](https://github.com/ahammednibras8/agent-runtime/releases) · [Installation](docs/installation.md) · [Roadmap](README.md#roadmap)
+
+## Unreleased
+
+- Synchronous runs can [checkpoint completed tool calls in SQLite](docs/recovery.md). Call `agent.resume(checkpoint)` to continue from the last saved step. The saved tool calls count toward the run's limit. The returned usage covers replies received after resuming.
+- Recovery preserves OpenAI reasoning items and Gemini thought signatures. A request in progress can repeat. An external write can also repeat if the process stops before the result is committed.
+
 ## 0.3.0
 
-Use `AsyncAgent.run()` to await a complete answer or `AsyncAgent.stream()` to display text as it arrives. Both support OpenAI Responses and Gemini Interactions. The synchronous `Agent` remains available.
+[Release notes](docs/releases/v0.3.0.md) · [Download](https://github.com/ahammednibras8/agent-runtime/releases/tag/v0.3.0)
 
 ### Added
 
-- Register async tools with `@agent.tool`. Within a run, `AsyncAgent` validates and awaits one tool call at a time and sends the result back to the model.
-- Set `max_concurrency` to limit active runs and streams on one agent. Set `timeout` on `AsyncAgent.run()` to share one deadline across queueing, model requests, retry delays and tools.
-- Enable `max_retries` on either async provider adapter to retry connection failures, connect timeouts and HTTP 503 responses during `run()`. A retry resends the failed model request with any completed tool results. Retries are off by default and can incur additional charges.
-- Read `result.usage` after a synchronous or async run. Missing token counts stay unknown. Call `result.usage.estimate_cost()` with your own input and output rates per million tokens to estimate the cost.
+- `AsyncAgent.run()` supports coroutine tools with OpenAI Responses and Gemini Interactions. `AsyncAgent.stream()` yields text as it arrives.
+- `max_concurrency` limits active runs and streams per agent. A run's `timeout` includes queueing, requests, retry delays and tool execution.
+- Async adapters accept `max_retries` for connection errors, connect timeouts and HTTP 503. The default is zero.
+- Both agents report `result.usage`. Pass your rates to `estimate_cost()` to price the reported input and output tokens.
 
 ### Changed
 
-- Both agents raise `ToolCallLimitError` (a subclass of `RuntimeError`) before executing a tool beyond the limit. An expired async run deadline raises `RunTimeoutError` (a subclass of `TimeoutError`).
-- The [developer assistant](examples/developer_assistant/README.md) now runs asynchronously, supports `--stream` and accepts optional pricing with `--rates`. In `--report` mode it prints validated JSON only after the HTTP client closes successfully.
+- Both agents raise `ToolCallLimitError` before exceeding the tool limit. It inherits from `RuntimeError`. An expired async deadline raises `RunTimeoutError`, a subclass of `TimeoutError`.
+- The [developer assistant](examples/developer_assistant/README.md) runs asynchronously and adds `--stream` and `--rates`. Report mode waits for client cleanup before writing JSON.
 
 ### Limitations
 
-- Streaming yields text only. It skips tools and returns no transcript or usage report. If a stream fails, any text already displayed is partial. The SDK does not retry the stream or replay its output.
-- Interrupted runs have no durable checkpoint. Restarting a run can repeat tool side effects.
+Streams skip tools, return no transcript or usage report and do not retry. The v0.3.0 wheel cannot resume interrupted runs.
 
 ## 0.2.0
 
-Agent Runtime's first release combines the Python SDK and a [developer assistant](examples/developer_assistant/README.md) that reads project files. It requires Python 3.13 or newer. See the [installation instructions](README.md#install-the-release-wheel) for the wheel and example.
+[Release notes](docs/releases/v0.2.0.md) · [Download](https://github.com/ahammednibras8/agent-runtime/releases/tag/v0.2.0)
 
 ### Added
 
-- Run an agent with OpenAI Responses, Gemini Interactions, a custom synchronous model, or a local `MockModel` that records requests.
-- Continue or branch a conversation by passing `RunResult.messages` to `Agent.run(message_history=...)`. The transcript preserves tool calls and their results without re-executing them.
-- Register Python functions with `@agent.tool`. The SDK generates input schemas, applies defaults for omitted arguments and validates values before calling a tool.
-- Limit tool executions with `max_tool_calls` (default 10 per run). Once the limit is reached, the model can still answer. A further tool request raises `RuntimeError` before execution.
-- Validate a completed JSON reply locally with `RunResult.parse_output()` and a Pydantic model. Parsing makes no additional model request.
-- Run the developer assistant offline or ask either provider for a JSON report. The assistant checks the Python requirement and test command against tool results before printing the report.
+- First release for Python 3.13+. `Agent.run()` accepts an OpenAI, Gemini, custom or mock model.
+- `@agent.tool` registers a function, builds its input schema and validates arguments. The default budget is ten executions per run.
+- `message_history` lets callers continue or branch a conversation. `result.parse_output()` validates JSON locally with Pydantic.
+- The developer assistant reads the project's Python requirement and test command. Report mode verifies both values against the tool results.
 
 ### Limitations
 
-- The public API is provisional. Execution is synchronous and supports one tool call per model turn.
-- Tool parameters must be positional-or-keyword or keyword-only and annotated with `int`, `float`, `str` or `bool`.
-- The SDK has no automatic retries or durable checkpoints. Restarting a failed run can repeat a tool's side effects.
+Execution is synchronous with one tool call per model turn. The runner raises `RuntimeError` at the tool limit. Tool arguments support `int`, `float`, `str` and `bool`. There are no automatic retries or durable checkpoints in this version.
