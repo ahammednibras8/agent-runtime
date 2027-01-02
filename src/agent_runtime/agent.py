@@ -229,14 +229,22 @@ class Agent(_ToolRegistry):
         prompt = inputs[start - 1]
         if not isinstance(prompt, Message) or prompt.role is not Role.USER:
             raise ValueError("Missing checkpoint prompt")
-        for i in range(start, len(inputs), 2):
-            call, result = inputs[i], inputs[i + 1]
+
+        i = 0
+        while i < len(inputs):
+            call = inputs[i]
+            if i < start and isinstance(call, Message):
+                i += 1
+                continue
+
+            result = inputs[i + 1]
             if (
                 not isinstance(call, ToolCall)
                 or not isinstance(result, ToolResult)
                 or call.call_id != result.call_id
             ):
                 raise ValueError("Invalid checkpoint tool pair")
+            i += 2
 
         return self._run(inputs, max_tool_calls, checkpoint, tool_calls=step)
 

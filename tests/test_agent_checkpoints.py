@@ -302,6 +302,11 @@ def test_resume_counts_saved_calls_toward_limit(tmp_path: Path) -> None:
 _USER = Message(Role.USER, "Check A")
 _CALL = ToolCall("a", "lookup_payment", {"payment_id": "A"})
 _RESULT = ToolResult("a", "paid")
+_CURRENT = (
+    Message(Role.USER, "Check B"),
+    ToolCall("b", "lookup_payment", {"payment_id": "B"}),
+    ToolResult("b", "paid"),
+)
 _LATE_SYSTEM = (Message(Role.USER, "Hi"), Message(Role.SYSTEM, "Too late"))
 
 
@@ -314,6 +319,13 @@ _LATE_SYSTEM = (Message(Role.USER, "Hi"), Message(Role.SYSTEM, "Too late"))
         (1, (_RESULT, _CALL, _RESULT), "Missing checkpoint prompt"),
         (1, (_USER, _CALL, ToolResult("b", "paid")), "Invalid checkpoint tool pair"),
         (1, (*_LATE_SYSTEM, _USER, _CALL, _RESULT), "one leading system message"),
+        (1, (_RESULT, *_CURRENT), "Invalid checkpoint tool pair"),
+        (1, (_USER, _CALL, *_CURRENT), "Invalid checkpoint tool pair"),
+        (
+            1,
+            (_USER, _CALL, ToolResult("b", "paid"), *_CURRENT),
+            "Invalid checkpoint tool pair",
+        ),
     ],
 )
 def test_resume_rejects_invalid_checkpoint_before_work(
