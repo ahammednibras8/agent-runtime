@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from agent_runtime.checkpoint_codec import encode_history
+from agent_runtime.checkpoints import (
+    CheckpointConfig,
+    reserve_run_id,
+    save_checkpoint,
+)
 from agent_runtime.errors import RunTimeoutError, ToolCallLimitError
 from agent_runtime.messages import (
     ConversationItem,
@@ -176,6 +182,7 @@ class Agent(_ToolRegistry):
         *,
         message_history: Sequence[ConversationItem] | None = None,
         max_tool_calls: int = 10,
+        checkpoint: CheckpointConfig | None = None,
     ) -> RunResult:
         """Run until the model answers, allowing up to max_tool_calls executions.
 
@@ -187,6 +194,10 @@ class Agent(_ToolRegistry):
             raise ValueError("max_tool_calls must be a non-negative integer")
 
         inputs = _prepare_inputs(prompt, message_history, self._system_prompt)
+
+        if checkpoint is not None:
+            reserve_run_id(checkpoint.conn, checkpoint.run_id)
+
         first_reply = len(inputs)
         tool_calls = 0
 
@@ -210,6 +221,15 @@ class Agent(_ToolRegistry):
                 )
 
                 inputs = inputs + (response, tool_result)
+
+                if checkpoint is not None:
+                    save_checkpoint(
+                        checkpoint.conn,
+                        checkpoint.run_id,
+                        tool_calls,
+                        encode_history(inputs),
+                    )
+
                 continue
 
             return _finish_run(inputs, response, first_reply=first_reply)
