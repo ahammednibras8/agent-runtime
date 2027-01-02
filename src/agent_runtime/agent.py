@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from agent_runtime.checkpoint_codec import encode_history
+from agent_runtime.checkpoint_codec import decode_history, encode_history
 from agent_runtime.checkpoints import (
     CheckpointConfig,
+    load_checkpoint,
     reserve_run_id,
     save_checkpoint,
 )
@@ -198,8 +199,51 @@ class Agent(_ToolRegistry):
         if checkpoint is not None:
             reserve_run_id(checkpoint.conn, checkpoint.run_id)
 
+        return self._run(inputs, max_tool_calls, checkpoint, tool_calls=0)
+
+    def resume(
+        self, checkpoint: CheckpointConfig, *, max_tool_calls: int = 10
+    ) -> RunResult:
+        """Continue a saved run. Usage covers only new model replies."""
+        if type(max_tool_calls) is not int or max_tool_calls < 0:
+            raise ValueError("max_tool_calls must be a non-negative integer")
+
+        if checkpoint.conn.in_transaction:
+            raise ValueError("checkpoint connection must be idle")
+
+        saved = load_checkpoint(checkpoint.conn, checkpoint.run_id)
+        if saved is None:
+            raise ValueError("Checkpoint not found")
+
+        step, state = saved
+        inputs = decode_history(state)
+        if type(step) is not int or step < 1 or len(inputs) < 2 * step + 1:
+            raise ValueError("Invalid checkpoint step")
+
+        start = len(inputs) - 2 * step
+        prompt = inputs[start - 1]
+        if not isinstance(prompt, Message) or prompt.role is not Role.USER:
+            raise ValueError("Missing checkpoint prompt")
+        for i in range(start, len(inputs), 2):
+            call, result = inputs[i], inputs[i + 1]
+            if (
+                not isinstance(call, ToolCall)
+                or not isinstance(result, ToolResult)
+                or call.call_id != result.call_id
+            ):
+                raise ValueError("Invalid checkpoint tool pair")
+
+        return self._run(inputs, max_tool_calls, checkpoint, tool_calls=step)
+
+    def _run(
+        self,
+        inputs: tuple[ConversationItem, ...],
+        max_tool_calls: int,
+        checkpoint: CheckpointConfig | None,
+        *,
+        tool_calls: int,
+    ) -> RunResult:
         first_reply = len(inputs)
-        tool_calls = 0
 
         while True:
             if self._tools and isinstance(self._model, ToolAwareModel):

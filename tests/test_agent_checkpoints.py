@@ -40,8 +40,11 @@ def test_payment_committed_before_follow_up(tmp_path: Path) -> None:
 
     agent = Agent(PaymentModel())
 
+    lookups: list[str] = []
+
     @agent.tool
     def lookup_payment(payment_id: str) -> str:
+        lookups.append(payment_id)
         return {"pay_123": "paid"}[payment_id]
 
     with closing(sqlite3.connect(db)) as writer:
@@ -49,6 +52,35 @@ def test_payment_committed_before_follow_up(tmp_path: Path) -> None:
         config = CheckpointConfig(writer, "run-1")
         with pytest.raises(RuntimeError, match="follow-up failed"):
             agent.run(prompt, checkpoint=config)
+
+    requests: list[tuple[ConversationItem, ...]] = []
+
+    class RestartModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message:
+            requests.append(tuple(messages))
+            return Message(Role.ASSISTANT, "Payment received.")
+
+    restarted = Agent(RestartModel())
+    restarted.tool(lookup_payment)
+    with closing(sqlite3.connect(db)) as reader:
+        result = restarted.resume(CheckpointConfig(reader, "run-1"))
+
+    assert requests == [expected]
+    assert lookups == ["pay_123"]
+    assert result.output == "Payment received."
+
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE orders (id INTEGER)")
+        conn.execute("INSERT INTO orders VALUES (1)")
+        model = MockModel("unexpected")
+
+        with pytest.raises(ValueError, match="connection must be idle"):
+            Agent(model).resume(CheckpointConfig(conn, "run-1"))
+
+        assert model.requests == []
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT id FROM orders").fetchall() == []
 
 
 def test_run_id_reserved_before_first_request(tmp_path: Path) -> None:
