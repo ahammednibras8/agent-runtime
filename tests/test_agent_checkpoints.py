@@ -5,12 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from agent_runtime import Agent
-from agent_runtime.checkpoint_codec import decode_history
+from agent_runtime import Agent, ToolCallLimitError
+from agent_runtime.checkpoint_codec import decode_history, encode_history
 from agent_runtime.checkpoints import (
     CheckpointConfig,
     initialize_db,
     load_checkpoint,
+    save_checkpoint,
 )
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.models import MockModel
@@ -253,3 +254,45 @@ def test_run_without_checkpoint_preserves_non_json_result() -> None:
 
     assert result.output == "Receipt found."
     assert result.messages == expected + (answer,)
+
+
+def test_resume_counts_saved_calls_toward_limit(tmp_path: Path) -> None:
+    db = tmp_path / "payments.db"
+    step1 = (
+        Message(Role.USER, "Check A"),
+        ToolCall("a", "lookup_payment", {"payment_id": "A"}),
+        ToolResult("a", "paid"),
+        Message(Role.ASSISTANT, "A is paid."),
+        Message(Role.USER, "Check B, C and D"),
+        ToolCall("b", "lookup_payment", {"payment_id": "B"}),
+        ToolResult("b", "paid"),
+    )
+    second = ToolCall("c", "lookup_payment", {"payment_id": "C"})
+    blocked = ToolCall("d", "lookup_payment", {"payment_id": "D"})
+    replies = iter((second, blocked))
+    attempts: list[str] = []
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> ToolCall:
+            return next(replies)
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> str:
+        attempts.append(payment_id)
+        return "pending"
+
+    with closing(sqlite3.connect(db)) as conn:
+        initialize_db(conn)
+        save_checkpoint(conn, "r1", 1, encode_history(step1))
+        with pytest.raises(ToolCallLimitError):
+            agent.resume(CheckpointConfig(conn, "r1"), max_tool_calls=2)
+
+    assert attempts == ["C"]
+    with closing(sqlite3.connect(db)) as reader:
+        saved = load_checkpoint(reader, "r1")
+        assert saved is not None
+        step, state = saved
+        assert step == 2
+        assert decode_history(state) == step1 + (second, ToolResult("c", "pending"))
