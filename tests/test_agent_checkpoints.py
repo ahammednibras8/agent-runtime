@@ -15,6 +15,7 @@ from agent_runtime.checkpoints import (
 )
 from agent_runtime.messages import ConversationItem, Message, Role, ToolCall, ToolResult
 from agent_runtime.models import MockModel
+from agent_runtime.usage import TokenUsage
 
 
 def test_payment_committed_before_follow_up(tmp_path: Path) -> None:
@@ -336,3 +337,37 @@ def test_resume_rejects_invalid_checkpoint_before_work(
 
     assert model.requests == []
     assert attempts == []
+
+
+@pytest.mark.parametrize("saved_usage", [TokenUsage(100, 10, 110), None])
+def test_resume_counts_only_new_replies(saved_usage: TokenUsage | None) -> None:
+    history = (
+        Message(Role.USER, "Check A and B"),
+        ToolCall("a", "lookup_payment", {"payment_id": "A"}, usage=saved_usage),
+        ToolResult("a", "paid"),
+    )
+    second = ToolCall(
+        "b", "lookup_payment", {"payment_id": "B"}, usage=TokenUsage(150, 5, 155)
+    )
+    answer = Message(Role.ASSISTANT, "B is pending.", usage=TokenUsage(200, 8, 210))
+    replies = iter((second, answer))
+
+    class PaymentModel:
+        def generate(self, messages: Sequence[ConversationItem]) -> Message | ToolCall:
+            return next(replies)
+
+    agent = Agent(PaymentModel())
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> str:
+        return {"B": "pending"}[payment_id]
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        initialize_db(conn)
+        save_checkpoint(conn, "r1", 1, encode_history(history))
+        result = agent.resume(CheckpointConfig(conn, "r1"))
+
+    restored = result.messages[1]
+    assert isinstance(restored, ToolCall)
+    assert restored.usage == saved_usage
+    assert result.usage == TokenUsage(350, 13, 365)
