@@ -296,3 +296,43 @@ def test_resume_counts_saved_calls_toward_limit(tmp_path: Path) -> None:
         step, state = saved
         assert step == 2
         assert decode_history(state) == step1 + (second, ToolResult("c", "pending"))
+
+
+_USER = Message(Role.USER, "Check A")
+_CALL = ToolCall("a", "lookup_payment", {"payment_id": "A"})
+_RESULT = ToolResult("a", "paid")
+_LATE_SYSTEM = (Message(Role.USER, "Hi"), Message(Role.SYSTEM, "Too late"))
+
+
+@pytest.mark.parametrize(
+    ("step", "history", "error"),
+    [
+        (None, (), "Checkpoint not found"),
+        (0, (_USER, _CALL, _RESULT), "Invalid checkpoint step"),
+        (2, (_USER, _CALL, _RESULT), "Invalid checkpoint step"),
+        (1, (_RESULT, _CALL, _RESULT), "Missing checkpoint prompt"),
+        (1, (_USER, _CALL, ToolResult("b", "paid")), "Invalid checkpoint tool pair"),
+        (1, (*_LATE_SYSTEM, _USER, _CALL, _RESULT), "one leading system message"),
+    ],
+)
+def test_resume_rejects_invalid_checkpoint_before_work(
+    step: int | None, history: tuple[ConversationItem, ...], error: str
+) -> None:
+    model = MockModel("unexpected")
+    agent = Agent(model)
+    attempts: list[str] = []
+
+    @agent.tool
+    def lookup_payment(payment_id: str) -> str:
+        attempts.append(payment_id)
+        return "paid"
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        initialize_db(conn)
+        if step is not None:
+            save_checkpoint(conn, "r1", step, encode_history(history))
+        with pytest.raises(ValueError, match=error):
+            agent.resume(CheckpointConfig(conn, "r1"))
+
+    assert model.requests == []
+    assert attempts == []

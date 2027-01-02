@@ -49,6 +49,12 @@ class RunResult:
         return output_type.model_validate(data, strict=True)
 
 
+def _validate_system_position(history: Sequence[ConversationItem]) -> None:
+    for index, message in enumerate(history):
+        if isinstance(message, Message) and message.role is Role.SYSTEM and index != 0:
+            raise ValueError("History supports only one leading system message")
+
+
 def _prepare_inputs(
     prompt: str,
     message_history: Sequence[ConversationItem] | None,
@@ -57,9 +63,7 @@ def _prepare_inputs(
     """Validate history and build the initial model request."""
     history = () if message_history is None else tuple(message_history)
 
-    for index, message in enumerate(history):
-        if isinstance(message, Message) and message.role is Role.SYSTEM and index != 0:
-            raise ValueError("History supports only one leading system message")
+    _validate_system_position(history)
 
     if history and isinstance(history[0], Message) and history[0].role is Role.SYSTEM:
         if system_prompt is not None and history[0].content != system_prompt:
@@ -217,6 +221,7 @@ class Agent(_ToolRegistry):
 
         step, state = saved
         inputs = decode_history(state)
+        _validate_system_position(inputs)
         if type(step) is not int or step < 1 or len(inputs) < 2 * step + 1:
             raise ValueError("Invalid checkpoint step")
 
